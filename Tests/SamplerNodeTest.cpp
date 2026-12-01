@@ -1475,3 +1475,208 @@ TEST_CASE("node: a message of a later token plays at its timestamp", "[deuterium
   CHECK(peak(b.l, 0, 300) == 0.);
   CHECK(std::abs(b.l[400]) > 0.05);
 }
+
+// ---- Sustain pedal ----
+
+namespace
+{
+libremidi::ump cc(int channel, int number, int value)
+{
+  return libremidi::from_midi1::control_change(channel, number, value);
+}
+}
+
+TEST_CASE("node: the sustain pedal holds released keys until it is lifted", "[deuterium]")
+{
+  NodeRig rig{4.};
+  rig.on(0, 60);
+  rig.midi(cc(0, 64, 127));
+  REQUIRE(rig.tick() > 0.05);
+  rig.off(0, 60);
+  CHECK(rig.run(0.1) > 0.05);
+  CHECK(rig.sounding() == std::vector<int>{60});
+  rig.midi(cc(0, 64, 0));
+  CHECK(rig.run(0.1) < silent);
+
+  // A key struck while the pedal is down is held as well
+  rig.midi(cc(0, 64, 100));
+  rig.on(0, 62);
+  rig.tick();
+  rig.off(0, 62);
+  CHECK(rig.run(0.1) > 0.05);
+  rig.midi(cc(0, 64, 63)); // below 64: up
+  CHECK(rig.run(0.1) < silent);
+}
+
+TEST_CASE("node: a key still down sounds on when the pedal is lifted", "[deuterium]")
+{
+  NodeRig rig{4.};
+  rig.midi(cc(0, 64, 127));
+  rig.on(0, 60);
+  rig.tick();
+  rig.midi(cc(0, 64, 0));
+  CHECK(rig.run(0.1) > 0.05);
+  rig.off(0, 60);
+  CHECK(rig.run(0.1) < silent);
+}
+
+// The new strike sounds and the previous one of the same key is released,
+// so that repeated notes under the pedal do not pile up
+TEST_CASE("node: striking a sustained key again", "[deuterium]")
+{
+  NodeRig rig{4.};
+  rig.node->set_control(Release, ossia::vec2f{0.5f, 0.f});
+  rig.midi(cc(0, 64, 127));
+  rig.on(0, 60);
+  rig.tick();
+  rig.off(0, 60);
+  rig.tick();
+  REQUIRE(rig.sounding() == std::vector<int>{60});
+  rig.on(0, 60);
+  rig.tick();
+  int held = 0, released = 0;
+  for(const auto& v : rig.node->m_voices)
+    if(v.playing && v.note == 60)
+      (v.released ? released : held)++;
+  CHECK(held == 1);
+  CHECK(released == 1);
+
+  // Lifting the pedal while the key is down keeps the new strike
+  rig.midi(cc(0, 64, 0));
+  rig.run(0.6);
+  CHECK(rig.sounding() == std::vector<int>{60});
+  CHECK(rig.playing() == 1);
+  rig.off(0, 60);
+  CHECK(rig.run(0.6) < silent);
+}
+
+TEST_CASE("node: the sustain pedal holds the notes of its channel", "[deuterium]")
+{
+  NodeRig rig{4.};
+  rig.midi(cc(1, 64, 127));
+  rig.on(0, 60);
+  rig.on(1, 62);
+  rig.tick();
+  rig.off(0, 60);
+  rig.off(1, 62);
+  rig.run(0.1);
+  CHECK(rig.sounding() == std::vector<int>{62});
+  rig.midi(cc(1, 64, 0));
+  CHECK(rig.run(0.1) < silent);
+}
+
+// MIDI 1.0: All Notes Off is a note-off for every key, so the pedal still
+// holds them; All Sound Off silences them anyway; Reset All Controllers
+// lifts the pedal
+TEST_CASE("node: channel mode messages and the sustain pedal", "[deuterium]")
+{
+  NodeRig rig{4.};
+  rig.midi(cc(0, 64, 127));
+  rig.on(0, 60);
+  rig.tick();
+  rig.midi(cc(0, 123, 0));
+  CHECK(rig.run(0.1) > 0.05);
+  rig.midi(cc(0, 64, 0));
+  CHECK(rig.run(0.1) < silent);
+
+  rig.midi(cc(0, 64, 127));
+  rig.on(0, 62);
+  rig.tick();
+  rig.midi(cc(0, 120, 0));
+  CHECK(rig.run(0.05) < silent);
+  CHECK(rig.playing() == 0);
+
+  rig.on(0, 64);
+  rig.tick();
+  rig.off(0, 64);
+  CHECK(rig.run(0.1) > 0.05);
+  rig.midi(cc(0, 121, 0));
+  CHECK(rig.run(0.1) < silent);
+
+  // The pedal is up after the reset
+  rig.on(0, 65);
+  rig.tick();
+  rig.off(0, 65);
+  CHECK(rig.run(0.1) < silent);
+}
+
+// The transport's all-notes-off ends the sustained notes and lifts the pedal
+TEST_CASE("node: stopping the transport lifts the sustain pedal", "[deuterium]")
+{
+  NodeRig rig{4.};
+  rig.midi(cc(0, 64, 127));
+  rig.on(0, 60);
+  rig.tick();
+  rig.off(0, 60);
+  rig.tick();
+  rig.node->all_notes_off();
+  CHECK(rig.run(0.1) < silent);
+  rig.on(0, 62);
+  rig.tick();
+  rig.off(0, 62);
+  CHECK(rig.run(0.1) < silent);
+}
+
+// The dampers fall when the pedal is lifted: that is when the release
+// samples of the keys it held play
+TEST_CASE("node: release samples of sustained keys play when the pedal is lifted", "[deuterium]")
+{
+  NodeRig r{4., false, true};
+  auto& rel = addRegion(r);
+  rel.releaseTrigger = true;
+  const auto releases = [&] {
+    int n = 0;
+    for(const auto& v : r.node->m_voices)
+      n += v.playing && v.region == &rel ? 1 : 0;
+    return n;
+  };
+  r.midi(cc(1, 64, 127));
+  r.on(1, 60);
+  r.tick();
+  r.off(1, 60);
+  r.tick();
+  CHECK(releases() == 0);
+  r.midi(cc(1, 64, 0));
+  r.tick();
+  CHECK(releases() == 1);
+
+  // Struck again under the pedal and released: one release sample, at the end
+  r.midi(cc(1, 64, 127));
+  r.on(1, 62);
+  r.tick();
+  r.off(1, 62);
+  r.tick();
+  r.on(1, 62);
+  r.tick();
+  r.off(1, 62);
+  r.tick();
+  int before = 0;
+  for(const auto& v : r.node->m_voices)
+    before += v.playing && v.region == &rel && v.note == 62 ? 1 : 0;
+  CHECK(before == 0);
+  r.midi(cc(1, 64, 0));
+  r.tick();
+  int after = 0;
+  for(const auto& v : r.node->m_voices)
+    after += v.playing && v.region == &rel && v.note == 62 ? 1 : 0;
+  CHECK(after == 1);
+}
+// Legato carries a sustained note on to the next key: that key holds it now
+TEST_CASE("node: a legato step from a sustained note follows the new key", "[deuterium]")
+{
+  NodeRig r{4., false, true};
+  r.node->set_control(VoiceMode, int(SamplerParams::Legato));
+  r.midi(cc(1, 64, 127));
+  r.on(1, 60);
+  r.tick();
+  r.off(1, 60);
+  r.tick();
+  r.on(1, 62);
+  r.tick();
+  r.midi(cc(1, 64, 0));
+  r.run(0.1);
+  CHECK(r.sounding() == std::vector<int>{62});
+  r.off(1, 62);
+  CHECK(r.run(0.1) < silent);
+}
+

@@ -52,6 +52,8 @@ struct gig_voice
   bool playing{};
   bool released{};
   bool choked{};
+  //! The key is up and the sustain pedal of the channel holds the note
+  bool sustained{};
   double chokeSeconds{0.3}; // fade-out once choked
   int channel{};            // MIDI channel of the key, 0-15
   int line{-1};             // mono-style line it sounds on, -1 = none
@@ -230,14 +232,22 @@ public:
   void all_notes_off() noexcept override
   {
     for(auto& v : m_voices)
+      release(v);
+    // The transport stopped: nothing will lift a pedal held in the sequence
+    std::fill(std::begin(m_pedal), std::end(m_pedal), false);
+    for(auto& k : m_pedalKeys)
+      k.reset();
+  }
+
+  static void release(gig_voice& v) noexcept
+  {
+    v.sustained = false;
+    if(v.playing && !v.released)
     {
-      if(v.playing && !v.released)
-      {
-        v.amp_adsr.startRelease();
-        v.filterEnv.release();
-        v.fileModEnv.release();
-        v.released = true;
-      }
+      v.amp_adsr.startRelease();
+      v.filterEnv.release();
+      v.fileModEnv.release();
+      v.released = true;
     }
   }
 
@@ -402,6 +412,13 @@ public:
         case libremidi::message_type::CONTROL_CHANGE: {
           switch(data[1])
           {
+            case 64: // Sustain pedal: down from 64
+              m_cc[64] = data[2] & 127;
+              if(data[2] >= 64)
+                m_pedal[channel] = true;
+              else
+                pedal_up(instr, channel);
+              break;
             case 120: // All Sound Off
               for(auto& v : m_voices)
                 stop_voice(v);
@@ -417,9 +434,17 @@ public:
               for(int c = 64; c <= 67; c++)
                 m_cc[c] = 0;
               m_cc[128] = 0;
+              pedal_up(instr, channel);
               break;
-            case 123: // All Notes Off
-              all_notes_off();
+            case 123: // All Notes Off: a note-off for every key, so the
+                      // sustain pedal still holds them (MIDI 1.0)
+              for(auto& v : m_voices)
+              {
+                if(m_pedal[v.channel] && v.playing && !v.released)
+                  v.sustained = true;
+                else
+                  release(v);
+              }
               clear_keys();
               break;
             default:
@@ -751,6 +776,8 @@ private:
       h.reset();
     for(auto& h : m_sounded)
       h.reset();
+    for(auto& k : m_pedalKeys)
+      k.reset();
     for(auto& l : m_lines)
     {
       l.count = 0;
@@ -860,6 +887,11 @@ private:
     // Struck again while pending: the earlier strike sounds first
     if(m_pendingCount > 0 && isPending(key(ch, note)))
       flush_pending(instr);
+    // Struck again while the pedal holds it: the new strike replaces the
+    // sustained one, which goes into its release instead of piling up
+    for(auto& v : m_voices)
+      if(v.sustained && v.note == note && v.channel == ch)
+        keyUp(v);
     m_held[ch].set(note);
     m_noteVelocity[ch][note] = (uint8_t)velocity;
     m_noteOnClock[ch][note] = m_clock;
@@ -963,7 +995,7 @@ private:
         continue;
       if(defer && voice.line >= firstDynamicLine)
         continue;
-      keyUp(voice);
+      keyReleased(voice);
     }
     // Stray or duplicate note-offs (dropped note-on, reload, controllers
     // sending both vel-0 and note-off) must not fire release triggers, nor
@@ -972,8 +1004,18 @@ private:
     m_sounded[ch].reset(note);
     if(!wasHeld || !sounded || m_params.ignoreNoteOff)
       return;
+    // The dampers fall when the pedal is lifted: so do the release samples
+    if(m_pedal[ch])
+    {
+      m_pedalKeys[ch].set(note);
+      return;
+    }
+    release_triggers(instr, ch, note);
+  }
 
-    // Release triggers: dedicated regions fired on note-off (gig)
+  // Release triggers: dedicated regions fired on note-off (gig)
+  void release_triggers(GigInstrument& instr, int ch, int note) noexcept
+  {
     const int velocity = m_noteVelocity[ch][note];
     const int matchNote = m_params.chromatic
                               ? std::clamp(m_params.chromaticRoot, 0, 127)
@@ -990,9 +1032,38 @@ private:
     }
   }
 
+  // A voice's key went up: the sustain pedal of its channel holds it
+  void keyReleased(gig_voice& voice) noexcept
+  {
+    if(m_pedal[voice.channel & 15] && voice.playing && !voice.released)
+      voice.sustained = true;
+    else
+      keyUp(voice);
+  }
+
+  // The sustain pedal of a channel went up: the notes it held are released,
+  // except those whose key is down again, and the release samples of their
+  // keys play
+  void pedal_up(GigInstrument& instr, int ch) noexcept
+  {
+    ch &= 15;
+    if(!m_pedal[ch])
+      return;
+    m_pedal[ch] = false;
+    for(auto& v : m_voices)
+      if(v.sustained && v.channel == ch)
+        keyUp(v);
+    const auto keys = m_pedalKeys[ch];
+    m_pedalKeys[ch].reset();
+    for(int note = 0; note < 128; note++)
+      if(keys.test(note) && !m_held[ch].test(note))
+        release_triggers(instr, ch, note);
+  }
+
   // A voice's key went up
   static void keyUp(gig_voice& voice) noexcept
   {
+    voice.sustained = false;
     // The key is up, but a note started with note-offs ignored plays on.
     // Per note, not per mode: a note held while the mode switched to Ignore
     // must still stop when its key is released.
@@ -1068,6 +1139,8 @@ private:
           v.glide.start(v.glide.current, target, true);
           v.note = note;
           v.channel = ch;
+          // The key it moves to is down: the pedal no longer holds it
+          v.sustained = false;
           v.startClock = m_clock; // the line moved: new for the chord guard
           retargeted = true;
         }
@@ -1422,7 +1495,7 @@ private:
     for(auto& v : m_voices)
       if(v.playing && !v.released && v.line >= firstDynamicLine
          && !isHeld(key(v.channel, v.note)))
-        keyUp(v);
+        keyReleased(v);
   }
 
   // Starts every region a key plays (chokes, round-robin / random picks)
@@ -1601,6 +1674,7 @@ private:
     voice.playing = true;
     voice.released = false;
     voice.choked = false;
+    voice.sustained = false;
     voice.chokeGain = 1.0;
     voice.oneShotEff = region.oneShot || fromRelease;
     voice.ignoresNoteOff = p.ignoreNoteOff;
@@ -1797,6 +1871,7 @@ private:
     voice.playing = false;
     voice.released = false;
     voice.choked = false;
+    voice.sustained = false;
     voice.chokeGain = 1.0;
     voice.head = {};
   }
@@ -1859,6 +1934,10 @@ public:
   // key a mono line never played (note priority, duophonic inner keys) does
   // not fire its release samples
   std::bitset<128> m_sounded[16];
+  // Sustain pedal per channel, and the keys released while it was down
+  // whose release samples wait for it
+  bool m_pedal[16]{};
+  std::bitset<128> m_pedalKeys[16];
 };
 
 Component::Component(
