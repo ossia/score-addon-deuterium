@@ -1793,3 +1793,44 @@ TEST_CASE("node: controllers crossfade the notes of their channel", "[deuterium]
   r.midi(cc(0, 1, 127));
   CHECK(r.run(0.05) < silent);
 }
+
+// ---- Alternation groups ----
+
+// More alternation groups on one key than a small per-note cache holds:
+// still exactly one alternative of each group per strike
+TEST_CASE("node: a key with many alternation groups plays one region of each", "[deuterium]")
+{
+  NodeRig r{4.};
+  auto& regions = r.node->m_gigInfo->instruments[0].regions;
+  const GigRegion base = regions[0];
+  regions.clear();
+  constexpr int groups = 40;
+  for(int g = 0; g < groups; g++)
+    for(int a = 0; a < 2; a++)
+    {
+      GigRegion region = base;
+      region.keyLow = uint8_t(60 - g);
+      region.keyHigh = uint8_t(60 + g);
+      region.selectionAlgo = 1;
+      region.rrIndex = a;
+      region.altGroup = g;
+      region.altIndex = uint8_t(a);
+      region.altCount = 2;
+      regions.push_back(region);
+    }
+  for(int strike = 0; strike < 2; strike++)
+  {
+    INFO("strike " << strike);
+    r.on(0, 60);
+    r.tick();
+    CHECK(r.playing() == groups);
+    std::vector<int> picked(groups, 0);
+    for(const auto& v : r.node->m_voices)
+      if(v.playing)
+        picked[v.region->altGroup]++;
+    CHECK(std::count(picked.begin(), picked.end(), 1) == groups);
+    r.off(0, 60);
+    r.run(0.1);
+    REQUIRE(r.playing() == 0);
+  }
+}
