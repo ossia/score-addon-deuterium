@@ -306,6 +306,7 @@ struct RawSampleBuffer
   int bitDepth{};
   bool signed8{false}; // 8-bit: RIFF formats are unsigned, Korg is signed
   int takeChannel{-1}; // >= 0: collapse a stereo frame to this channel
+  bool msDecode{false}; // stereo frames hold mid and side (gig MSDecode)
   int64_t totalSamples{};
   uint32_t sourceRate{44100};
   std::vector<int> regionIndices;
@@ -487,7 +488,7 @@ resampleArray(ossia::audio_array&& input, uint32_t sourceRate, int targetRate)
 ConvertedSample convertRawSampleData(
     const void* rawData, int64_t rawSize, int channels, int bitDepth,
     int64_t totalSamples, uint32_t sourceRate, int targetRate,
-    bool signed8 = false, int takeChannel = -1)
+    bool signed8 = false, int takeChannel = -1, bool msDecode = false)
 {
   ConvertedSample result;
   if(!rawData || rawSize <= 0 || totalSamples <= 0)
@@ -599,6 +600,17 @@ ConvertedSample convertRawSampleData(
         out_data[0][i] = s8(raw[i * 2]);
         out_data[1][i] = s8(raw[i * 2 + 1]);
       }
+    }
+  }
+
+  // Mid / side recordings: left = M + S, right = M - S
+  if(msDecode && outChannels == 2)
+  {
+    for(int64_t i = 0; i < totalSamples; i++)
+    {
+      const double m = out_data[0][i], s = out_data[1][i];
+      out_data[0][i] = m + s;
+      out_data[1][i] = m - s;
     }
   }
 
@@ -886,7 +898,7 @@ void convertAndPrune(
           converted[i] = convertRawSampleData(
               raw.data.data(), raw.data.size(), raw.channels, raw.bitDepth,
               raw.totalSamples, raw.sourceRate, targetRate, raw.signed8,
-              raw.takeChannel);
+              raw.takeChannel, raw.msDecode);
         }
         catch(...)
         {
@@ -1325,8 +1337,9 @@ bool collectRawBuffers_gig(
   const auto& destInstr = info.instruments[info.selectedInstrument];
 
   // Regions frequently share their sample (velocity layers, stereo pairs):
-  // read and store each source only once
-  std::unordered_map<const void*, std::size_t> seen;
+  // read and store each source only once per way of decoding it (as stored,
+  // or mid / side)
+  std::unordered_map<const void*, std::size_t> seen[2];
 
   using file_offset_t = RIFF::file_offset_t;
   constexpr file_offset_t chunkFrames = 65536;
@@ -1360,7 +1373,9 @@ bool collectRawBuffers_gig(
       if(regionIdx >= (int)destInstr.regions.size())
         break;
 
-      if(auto it = seen.find(smp); it != seen.end())
+      const bool msDecode = dimRgn->MSDecode && smp->Channels == 2;
+      auto& seenAs = seen[msDecode ? 1 : 0];
+      if(auto it = seenAs.find(smp); it != seenAs.end())
       {
         rawBuffers[it->second].regionIndices.push_back(regionIdx);
       }
@@ -1389,10 +1404,11 @@ bool collectRawBuffers_gig(
         {
           raw.channels = smp->Channels;
           raw.bitDepth = smp->BitDepth;
+          raw.msDecode = msDecode;
           raw.totalSamples = got;
           raw.sourceRate = smp->SamplesPerSecond;
           raw.regionIndices.push_back(regionIdx);
-          seen[smp] = rawBuffers.size();
+          seenAs[smp] = rawBuffers.size();
           rawBuffers.push_back(std::move(raw));
         }
       }
@@ -1429,7 +1445,20 @@ double dlsGainToLinear(int32_t gain)
   return std::pow(10.0, -std::abs((double)gain) / (20.0 * 655360.0));
 }
 
-void applyDlsArticulations(DLS::Articulator& art, GigRegion& region)
+// DLS2 channel output destinations (left, right, centre, LFE, left rear,
+// right rear) a region's articulations send it to: linear gains, < 0 = no
+// connection for that output
+struct DlsChannelSends
+{
+  std::array<double, 6> gain{-1., -1., -1., -1., -1., -1.};
+  bool any() const noexcept
+  {
+    return std::any_of(gain.begin(), gain.end(), [](double g) { return g >= 0.; });
+  }
+};
+
+void applyDlsArticulations(
+    DLS::Articulator& art, GigRegion& region, DlsChannelSends& sends)
 {
   for(auto* a = art.GetFirstArticulation(); a; a = art.GetNextArticulation())
   {
@@ -1473,6 +1502,19 @@ void applyDlsArticulations(DLS::Articulator& art, GigRegion& region)
           region.sampleAttenuation
               *= std::pow(10.0, -std::abs(scale / 655360.0) / 20.0);
           break;
+        case DLS::conn_dst_left:
+        case DLS::conn_dst_right:
+        case DLS::conn_dst_center:
+        case DLS::conn_dst_lfe_channel:
+        case DLS::conn_dst_leftrear:
+        case DLS::conn_dst_rightrear:
+          // Relative gain in 1/655360 dB, the minimum value being silence;
+          // never a boost, as for the other gains
+          sends.gain[c.Destination - DLS::conn_dst_left]
+              = scale == INT32_MIN ? 0.
+                                   : std::pow(
+                                         10.0, std::min(scale / 655360.0, 0.0) / 20.0);
+          break;
         case DLS::conn_dst_pitch:
           // Static tuning offset, pitch cents in 16.16
           region.pitchOffset += scale / 65536.0 / 100.0;
@@ -1499,6 +1541,55 @@ void applyDlsArticulations(DLS::Articulator& art, GigRegion& region)
       }
     }
   }
+}
+
+// Where a DLS region sounds between the left and right outputs, on top of
+// its pan connection. The engine pans with a constant-power law, so a
+// region sent with gains (l, r) gets the angle atan2(r, l) and the level
+// hypot(l, r).
+// - Channel sends (DLS2 output destinations) give both. Centre and rear
+//   outputs fold into left and right as in the ITU stereo downmix (centre
+//   and rears at -3 dB); there is no LFE output.
+// - Otherwise the wave link places a mono wave: its channel bits are the
+//   WAVEFORMATEXTENSIBLE speaker positions. Bit 0 alone is also the DLS 1
+//   "mono" value: it only means left within a multichannel or phase-grouped
+//   link. A stereo wave carries its own image.
+void placeDlsRegion(
+    const DLS::Region& rgn, int sampleChannels, const DlsChannelSends& sends,
+    GigRegion& region)
+{
+  double l = 0., r = 0.;
+  if(sends.any())
+  {
+    const auto g = [&](int i) { return std::max(0., sends.gain[i]); };
+    l = g(0) + M_SQRT1_2 * g(2) + M_SQRT1_2 * g(4);
+    r = g(1) + M_SQRT1_2 * g(2) + M_SQRT1_2 * g(5);
+    const double level = std::hypot(l, r);
+    if(level <= 0.)
+    {
+      // Sent nowhere: it never sounds
+      region.muted = true;
+      return;
+    }
+    region.sampleAttenuation *= level;
+  }
+  else
+  {
+    const uint32_t ch = rgn.Channel;
+    const bool linked = rgn.MultiChannel || rgn.PhaseGroup != 0 || (ch & ~1u) != 0;
+    if(sampleChannels != 1 || !linked)
+      return;
+    constexpr uint32_t frontLeft = 0x1, frontRight = 0x2, frontCenter = 0x4,
+                       backLeft = 0x10, backRight = 0x20;
+    const double centre = (ch & frontCenter) ? M_SQRT1_2 : 0.;
+    l = ((ch & frontLeft) ? 1. : 0.) + centre + ((ch & backLeft) ? M_SQRT1_2 : 0.);
+    r = ((ch & frontRight) ? 1. : 0.) + centre + ((ch & backRight) ? M_SQRT1_2 : 0.);
+    if(l <= 0. && r <= 0.)
+      return;
+  }
+  const double position = std::atan2(r, l) / (M_PI / 4.) - 1.; // -1 .. 1
+  region.pan = (int8_t)std::clamp<int>(
+      region.pan + (int)std::lround(position * 64.), -64, 63);
 }
 
 // DLS rips and conversions (VGMTrans and the like) name every instrument
@@ -1609,8 +1700,10 @@ loadMetadata_dls(const QString& filePath, DLS::File* dlsFile, int instrumentInde
 
     // EG1 / pan from the articulation connection blocks; instrument-level
     // articulations first, then region-level ones override.
-    applyDlsArticulations(*dlsInstr, region);
-    applyDlsArticulations(*rgn, region);
+    DlsChannelSends sends;
+    applyDlsArticulations(*dlsInstr, region, sends);
+    applyDlsArticulations(*rgn, region, sends);
+    placeDlsRegion(*rgn, smp->Channels, sends, region);
 
     sanitizeRegion(region);
     destInstr.regions.push_back(std::move(region));
