@@ -1845,3 +1845,240 @@ TEST_CASE("loader: bank_credits", "[deuterium]")
     CHECK(bankCredits(tmp("does-not-exist.gig")).author.isEmpty());
   }
 }
+
+// ---- Output placement: DLS2 wave links and channel sends, gig mid/side ----
+
+namespace
+{
+struct DlsSend
+{
+  uint16_t destination;
+  int32_t scale;
+};
+
+// One mono sample, one region per key from 40 up, each placed by its wave
+// link (flags, phase group, channel) and by the channel sends of a region
+// articulation
+struct DlsPlacement
+{
+  bool multiChannel{};
+  uint16_t phaseGroup{};
+  uint32_t channel{};
+  std::vector<DlsSend> sends;
+};
+QString makeDlsPlacementFile(const QString& path, const std::vector<DlsPlacement>& regions)
+{
+  {
+    DLS::File f;
+    DLS::Sample* smp = f.AddSample();
+    smp->FormatTag = DLS_WAVE_FORMAT_PCM;
+    smp->Channels = 1;
+    smp->BitDepth = 16;
+    smp->BlockAlign = 2;
+    smp->FrameSize = 2;
+    smp->SamplesPerSecond = RATE;
+    smp->AverageBytesPerSecond = RATE * 2;
+    smp->Resize(FRAMES);
+
+    DLS::Instrument* ins = f.AddInstrument();
+    ins->pInfo->Name = "Placement";
+    for(std::size_t i = 0; i < regions.size(); i++)
+    {
+      DLS::Region* rgn = ins->AddRegion();
+      rgn->SetKeyRange(uint16_t(40 + i), uint16_t(40 + i));
+      rgn->SetSample(smp);
+      rgn->MultiChannel = regions[i].multiChannel;
+      rgn->PhaseMaster = regions[i].phaseGroup != 0 && regions[i].channel == 1;
+      rgn->PhaseGroup = regions[i].phaseGroup;
+      rgn->Channel = regions[i].channel;
+    }
+    f.Save(path.toStdString());
+    auto data = rampData();
+    smp->SetPos(0);
+    smp->Write(data.data(), FRAMES);
+  }
+
+  // libgig does not create articulations: add the lar2 / art2 chunks to the
+  // region lists of the saved file
+  RIFF::File riff(path.toStdString());
+  RIFF::List* lins = riff.GetSubList(LIST_TYPE_LINS);
+  REQUIRE(lins);
+  RIFF::List* ins = lins->GetFirstSubList();
+  REQUIRE(ins);
+  RIFF::List* lrgn = ins->GetSubList(LIST_TYPE_LRGN);
+  REQUIRE(lrgn);
+  std::size_t i = 0;
+  for(RIFF::List* rgn = lrgn->GetFirstSubList(); rgn && i < regions.size();
+      rgn = lrgn->GetNextSubList(), i++)
+  {
+    const auto& sends = regions[i].sends;
+    if(sends.empty())
+      continue;
+    RIFF::List* lar2 = rgn->AddSubList(LIST_TYPE_LAR2);
+    const uint32_t size = 8 + 12 * sends.size();
+    RIFF::Chunk* art2 = lar2->AddSubChunk(CHUNK_ID_ART2, size);
+    auto* p = static_cast<uint8_t*>(art2->LoadChunkData());
+    REQUIRE(p);
+    const auto put16 = [&](uint32_t off, uint16_t v) {
+      p[off] = uint8_t(v);
+      p[off + 1] = uint8_t(v >> 8);
+    };
+    const auto put32 = [&](uint32_t off, uint32_t v) {
+      put16(off, uint16_t(v));
+      put16(off + 2, uint16_t(v >> 16));
+    };
+    put32(0, 8);
+    put32(4, uint32_t(sends.size()));
+    for(std::size_t c = 0; c < sends.size(); c++)
+    {
+      const uint32_t off = 8 + 12 * c;
+      put16(off, DLS::conn_src_none);
+      put16(off + 2, DLS::conn_src_none);
+      put16(off + 4, sends[c].destination);
+      put16(off + 6, DLS::conn_trn_none);
+      put32(off + 8, uint32_t(sends[c].scale));
+    }
+  }
+  riff.Save();
+  return path;
+}
+
+constexpr int32_t dlsDb(double db)
+{
+  return int32_t(db * 655360.);
+}
+}
+
+// A stereo pair of mono regions plays left and right; a plain mono region
+// stays centred. Channel bit 0 alone is also the DLS 1 "mono" value: it only
+// means left within a multichannel or phase-grouped link.
+TEST_CASE("loader: dls_wave_link_places_regions", "[deuterium]")
+{
+  const auto path = makeDlsPlacementFile(
+      tmp("placement_wlnk.dls"),
+      {{true, 1, 1, {}},   // 40: multichannel left, phase master
+       {true, 1, 2, {}},   // 41: multichannel right
+       {false, 0, 1, {}},  // 42: mono
+       {false, 2, 1, {}},  // 43: left of a phase group
+       {false, 2, 2, {}},  // 44: right of a phase group
+       {false, 0, 2, {}},  // 45: right channel of a stereo file
+       {true, 0, 4, {}}}); // 46: centre
+  auto info = loadGigFileMetadata(path);
+  REQUIRE(info);
+  const auto& regions = info->instruments[0].regions;
+  REQUIRE(regions.size() == 7);
+  CHECK(int(regions[0].pan) == -64);
+  CHECK(int(regions[1].pan) == 63);
+  CHECK(int(regions[2].pan) == 0);
+  CHECK(int(regions[3].pan) == -64);
+  CHECK(int(regions[4].pan) == 63);
+  CHECK(int(regions[5].pan) == 63);
+  CHECK(int(regions[6].pan) == 0);
+}
+
+// DLS2 channel output destinations: what a region sends to each output
+// sets its image and level, played through the engine's constant-power pan
+TEST_CASE("loader: dls_channel_sends_place_regions", "[deuterium]")
+{
+  using namespace DLS;
+  const auto path = makeDlsPlacementFile(
+      tmp("placement_sends.dls"),
+      {{false, 0, 0, {{conn_dst_left, dlsDb(0)}}},
+       {false, 0, 0, {{conn_dst_right, dlsDb(0)}}},
+       {false, 0, 0, {{conn_dst_left, dlsDb(-6)}, {conn_dst_right, dlsDb(0)}}},
+       {false, 0, 0, {{conn_dst_center, dlsDb(0)}}},
+       {false, 0, 0, {{conn_dst_leftrear, dlsDb(0)}}},
+       {false, 0, 0,
+        {{conn_dst_left, dlsDb(0)}, {conn_dst_right, int32_t(0x80000000)}}}});
+  auto info = loadGigFileMetadata(path);
+  REQUIRE(info);
+  const auto& regions = info->instruments[0].regions;
+  REQUIRE(regions.size() == 6);
+
+  // What the engine sends to the left and right outputs for a region
+  const auto outputs = [](const GigRegion& r) {
+    const double theta = (std::clamp(r.pan / 64.0, -1., 1.) + 1.) * (M_PI / 4.);
+    return std::pair{r.sampleAttenuation * std::cos(theta),
+                     r.sampleAttenuation * std::sin(theta)};
+  };
+  const auto near = [](double a, double b) { return std::abs(a - b) < 0.03; };
+
+  CHECK(int(regions[0].pan) == -64);
+  CHECK(near(outputs(regions[0]).first, 1.));
+  CHECK(int(regions[1].pan) == 63);
+  CHECK(near(outputs(regions[1]).second, 1.));
+  {
+    const auto [l, r] = outputs(regions[2]);
+    CHECK(near(l, std::pow(10., -6. / 20.)));
+    CHECK(near(r, 1.));
+  }
+  {
+    // The centre is shared between left and right at equal power
+    const auto [l, r] = outputs(regions[3]);
+    CHECK(int(regions[3].pan) == 0);
+    CHECK(near(l, M_SQRT1_2));
+    CHECK(near(r, M_SQRT1_2));
+  }
+  // Rear outputs fold into their side
+  CHECK(int(regions[4].pan) == -64);
+  // A send at the minimum gain is silence
+  CHECK(int(regions[5].pan) == -64);
+}
+
+// gig MSDecode: the stereo sample holds mid and side; a region asking for
+// it plays left = M + S, right = M - S. The same sample in a region that
+// does not ask plays as stored.
+TEST_CASE("loader: gig_mid_side_samples_are_decoded", "[deuterium]")
+{
+  const QString path = tmp("midside.gig");
+  {
+    gig::File f;
+    gig::Sample* smp = f.AddSample();
+    smp->Channels = 2;
+    smp->BitDepth = 16;
+    smp->FrameSize = 4;
+    smp->SamplesPerSecond = RATE;
+    smp->Resize(FRAMES);
+    gig::Instrument* ins = f.AddInstrument();
+    for(int i = 0; i < 2; i++)
+    {
+      gig::Region* rgn = ins->AddRegion();
+      rgn->SetKeyRange(36 + 12 * i, 47 + 12 * i);
+      rgn->SetSample(smp);
+      rgn->pDimensionRegions[0]->pSample = smp;
+      rgn->pDimensionRegions[0]->MSDecode = i == 0;
+    }
+    f.Save(path.toStdString());
+    std::vector<int16_t> data(FRAMES * 2);
+    for(int i = 0; i < FRAMES; i++)
+    {
+      data[2 * i] = 8000;     // mid
+      data[2 * i + 1] = 4000; // side
+    }
+    smp->SetPos(0);
+    smp->Write(data.data(), FRAMES);
+  }
+  auto info = loadGigFileMetadata(path);
+  REQUIRE(info);
+  auto loaded = loadGigFileSamples(info, RATE, {});
+  REQUIRE(loaded);
+  const auto& regions = loaded->instruments[0].regions;
+  REQUIRE(regions.size() == 2);
+  for(const auto& r : regions)
+  {
+    REQUIRE(r.sample.data);
+    REQUIRE(r.sample.data->size() == 2);
+    const double l = (*r.sample.data)[0][10] * 32768.;
+    const double rr = (*r.sample.data)[1][10] * 32768.;
+    if(r.keyLow == 36)
+    {
+      CHECK(std::abs(l - 12000.) < 1.);
+      CHECK(std::abs(rr - 4000.) < 1.);
+    }
+    else
+    {
+      CHECK(std::abs(l - 8000.) < 1.);
+      CHECK(std::abs(rr - 4000.) < 1.);
+    }
+  }
+}
