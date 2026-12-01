@@ -339,10 +339,38 @@ public:
     // In a zero-length window (paused / speed 0) only releases go through:
     // a voice started now would neither be heard nor ever advanced
     const bool paused = timings.length == 0;
+
+    // Every message takes effect at its frame of the window: the voices are
+    // rendered up to it first. Messages stamped before the window (left by
+    // an earlier token, or stamped at a discontinuity) apply at its start.
+    double* out_l = this->audio_out->data.channel(0).data() + timings.start_sample;
+    double* out_r = this->audio_out->data.channel(1).data() + timings.start_sample;
+    const int64_t blockStart = m_clock;
+    int64_t pos = 0;
+    const auto renderTo = [&](int64_t frame) noexcept {
+      frame = std::clamp<int64_t>(frame, pos, timings.length);
+      // Poly modes: a gathered chord is paired when its window closes
+      const auto window = (int64_t)(m_params.chordWindow * m_sampleRate);
+      while(!paused && m_pendingCount > 0)
+      {
+        const int64_t closeAt = std::max(m_pendingSince + window - blockStart, pos);
+        if(closeAt > frame)
+          break;
+        render(out_l, out_r, pos, closeAt);
+        pos = closeAt;
+        m_clock = blockStart + pos;
+        flush_pending(instr);
+      }
+      render(out_l, out_r, pos, frame);
+      pos = frame;
+      m_clock = blockStart + pos;
+    };
+
     for(const auto& [ts, data] : m_midiScratch)
     {
       if(!acceptsChannel(m_params, data[0]))
         continue;
+      renderTo(ts - timings.start_sample);
       libremidi::message m{{data[0], data[1], data[2]}};
       const int note = data[1];
       const int velocity = data[2];
@@ -410,17 +438,13 @@ public:
       }
     }
 
-    // Poly modes: a gathered chord is paired once its window has closed
-    if(m_pendingCount > 0 && !paused
-       && m_clock - m_pendingSince >= (int64_t)(m_params.chordWindow * m_sampleRate))
-      flush_pending(instr);
+    renderTo(timings.length);
+  }
 
-    // Block-accurate clock for note lengths (release-trigger attenuation)
-    m_clock += timings.length;
-
-    double* out_l = this->audio_out->data.channel(0).data() + timings.start_sample;
-    double* out_r = this->audio_out->data.channel(1).data() + timings.start_sample;
-
+  // Renders every voice over frames [from, to) of the window. Modulation
+  // runs at the rate of these spans: once per span between two messages.
+  void render(double* out_l, double* out_r, int64_t from, int64_t to) noexcept
+  {
     const auto& p = m_params;
     const int64_t xfadeFrames = (int64_t)(p.loopXfade * m_sampleRate);
 
@@ -451,7 +475,7 @@ public:
              (int64_t)voice.loop.end});
 
       // ---- block-rate modulation ----
-      const double blockFrames = timings.length;
+      const double blockFrames = double(to - from);
       double lfoVal = 0.;
       if(p.lfoDest != SamplerParams::LfoOff && p.lfoDepth > 0.f)
         lfoVal = voice.lfo.advanceBlock(blockFrames, p.lfoRate, p.lfoDelay, m_sampleRate);
@@ -556,7 +580,7 @@ public:
           = voice.choked ? 1.0 / std::max(1.0, m_sampleRate * voice.chokeSeconds)
                          : 0.0;
 
-      for(int64_t k = 0; k < timings.length; k++)
+      for(int64_t k = from; k < to; k++)
       {
         const auto sr = readPosition(
             voice.head.pos, totalFrames, voice.loop, xfadeFrames, voice.released);
