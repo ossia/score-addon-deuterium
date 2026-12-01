@@ -1369,3 +1369,109 @@ TEST_CASE("node: chromatic legato", "[deuterium]")
   CHECK(std::abs(pitchOf(r, 67) - 67.) < 1e-9);
   CHECK(r.playing() == 1);
 }
+
+// ---- MIDI timing within the buffer ----
+
+namespace
+{
+struct Rendered
+{
+  std::vector<double> l, r;
+};
+
+//! One graph tick, run as the given token windows (start, length), and the
+//! whole buffer it rendered
+Rendered renderTick(
+    NodeRig& rig, std::vector<std::pair<int64_t, int64_t>> tokens = {{0, frames}})
+{
+  auto flicks = [](int64_t s) {
+    return ossia::time_value{int64_t(s * ossia::flicks_per_second<double> / rate)};
+  };
+  rig.st.samples_since_start += frames;
+  for(auto [start, length] : tokens)
+  {
+    ossia::token_request tk;
+    tk.prev_date = flicks(rig.date + start);
+    tk.date = flicks(rig.date + start + length);
+    tk.start_sample = start;
+    tk.length_sample = length;
+    rig.node->run(tk, ossia::exec_state_facade{&rig.st});
+  }
+  rig.date += frames;
+  rig.node->midi_in->data.messages.clear();
+
+  Rendered res;
+  auto& out = rig.node->audio_out->data;
+  if(out.channels() >= 2)
+  {
+    res.l.assign(out.channel(0).begin(), out.channel(0).begin() + frames);
+    res.r.assign(out.channel(1).begin(), out.channel(1).begin() + frames);
+    for(auto& c : out.get())
+      std::fill(c.begin(), c.end(), 0.);
+  }
+  res.l.resize(frames);
+  res.r.resize(frames);
+  return res;
+}
+
+//! A message stamped at a frame of the buffer
+libremidi::ump at(int64_t frame, libremidi::ump m)
+{
+  m.timestamp = frame;
+  return m;
+}
+
+double peak(const std::vector<double>& v, int from, int to)
+{
+  double p = 0.;
+  for(int i = from; i < to; i++)
+    p = std::max(p, std::abs(v[i]));
+  return p;
+}
+}
+
+TEST_CASE("node: a note starts at its timestamp in the buffer", "[deuterium]")
+{
+  NodeRig rig{2.};
+  rig.midi(at(240, libremidi::from_midi1::note_on(0, 60, 127)));
+  const auto b = renderTick(rig);
+  CHECK(peak(b.l, 0, 240) == 0.);
+  CHECK(std::abs(b.l[340]) > 0.05);
+}
+
+// A short note whose note-on and note-off fall in the same buffer
+TEST_CASE("node: a note-on and its note-off in one buffer play for their length", "[deuterium]")
+{
+  NodeRig rig{2.};
+  rig.midi(at(100, libremidi::from_midi1::note_on(0, 60, 127)));
+  rig.midi(at(400, libremidi::from_midi1::note_off(0, 60, 0)));
+  const auto b = renderTick(rig);
+  CHECK(peak(b.l, 0, 100) == 0.);
+  CHECK(std::abs(b.l[300]) > 0.05);
+  CHECK(std::abs(b.l[399]) > 0.05);
+  CHECK(std::abs(b.l[479]) < std::abs(b.l[399]) / 2.);
+}
+
+TEST_CASE("node: a note-off releases at its timestamp in the buffer", "[deuterium]")
+{
+  NodeRig rig{2.};
+  rig.on(0, 60);
+  const auto held = renderTick(rig);
+  const double level = std::abs(held.l[479]);
+  REQUIRE(level > 0.05);
+  rig.midi(at(240, libremidi::from_midi1::note_off(0, 60, 0)));
+  const auto b = renderTick(rig);
+  CHECK(std::abs(std::abs(b.l[239]) - level) < 1e-9);
+  CHECK(std::abs(b.l[479]) < level / 2.);
+}
+
+// A tick split in two tokens: a message stamped in the second one starts
+// at its own frame, not at the start of the token
+TEST_CASE("node: a message of a later token plays at its timestamp", "[deuterium]")
+{
+  NodeRig rig{2.};
+  rig.midi(at(300, libremidi::from_midi1::note_on(0, 60, 127)));
+  const auto b = renderTick(rig, {{0, 240}, {240, 240}});
+  CHECK(peak(b.l, 0, 300) == 0.);
+  CHECK(std::abs(b.l[400]) > 0.05);
+}
