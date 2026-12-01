@@ -1721,3 +1721,75 @@ TEST_CASE("node: a stolen voice fades out instead of being cut", "[deuterium]")
   CHECK(r.playing() == 1);
   CHECK(r.sounding() == std::vector<int>{62});
 }
+
+// ---- Channel messages act on their channel ----
+// With every channel accepted, the messages of one channel still only reach
+// the notes of that channel.
+
+TEST_CASE("node: all notes off and all sound off act on their channel", "[deuterium]")
+{
+  NodeRig r{4.};
+  r.on(0, 60);
+  r.on(1, 64);
+  r.tick();
+  r.midi(cc(1, 123, 0));
+  r.run(0.1);
+  CHECK(r.sounding() == std::vector<int>{60});
+  r.on(1, 64);
+  r.tick();
+  r.midi(cc(1, 120, 0));
+  r.tick();
+  CHECK(r.sounding() == std::vector<int>{60});
+  r.off(0, 60);
+  CHECK(r.run(0.1) < silent);
+}
+
+TEST_CASE("node: pitch bend bends the notes of its channel", "[deuterium]")
+{
+  NodeRig r{4., false, true};
+  r.node->set_control(BendRange, 12.f);
+  r.on(0, 60);
+  r.on(1, 60);
+  r.midi(libremidi::from_midi1::pitch_bend(1, 65535));
+  r.run(0.1);
+  const gig_voice *v0 = nullptr, *v1 = nullptr;
+  for(const auto& v : r.node->m_voices)
+    if(v.playing && !v.released)
+      (v.channel == 1 ? v1 : v0) = &v;
+  REQUIRE(v0);
+  REQUIRE(v1);
+  CHECK(std::abs(v0->head.pos - 0.1 * rate) < 1.);
+  CHECK(v1->head.pos > 1.9 * v0->head.pos);
+}
+
+TEST_CASE("node: exclusive groups choke within their channel", "[deuterium]")
+{
+  NodeRig r{4.};
+  rigRegion(r).chokeGroup = 1;
+  r.on(0, 60);
+  r.tick();
+  r.on(1, 62);
+  r.run(0.05);
+  CHECK(sorted(r.sounding()) == std::vector<int>{60, 62});
+  r.on(1, 64);
+  r.run(0.5);
+  CHECK(sorted(r.sounding()) == std::vector<int>{60, 64});
+}
+
+// A layer crossfaded by the mod wheel follows the wheel of its own channel
+TEST_CASE("node: controllers crossfade the notes of their channel", "[deuterium]")
+{
+  NodeRig r{4.};
+  auto& g = rigRegion(r);
+  g.xfadeSource = 1;
+  g.xfadeInStart = 0;
+  g.xfadeInEnd = 0;
+  g.xfadeOutStart = 64;
+  g.xfadeOutEnd = 127;
+  r.on(0, 60);
+  REQUIRE(r.tick() > 0.05);
+  r.midi(cc(1, 1, 127));
+  CHECK(r.run(0.05) > 0.05);
+  r.midi(cc(0, 1, 127));
+  CHECK(r.run(0.05) < silent);
+}

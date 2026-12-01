@@ -307,7 +307,7 @@ inline std::vector<Process::ControlInlet*> makeSamplerControls(QObject* parent)
       PolyGlideFrom,
       {{QStringLiteral("Nearest note"), 0}, {QStringLiteral("Last note"), 1}},
       0, QStringLiteral("Poly glide from"));
-  // Each MIDI channel its own mono line, with its own pitch bend (MPE)
+  // Each MIDI channel its own mono line (MPE)
   v[PerChannel] = new Process::Toggle{
       false, QStringLiteral("Line per channel"), id(PerChannel), parent};
 

@@ -106,9 +106,12 @@ public:
     // for any reasonable amount of it
     m_midiScratch.reserve(1024);
     // Controller defaults (General MIDI) for the crossfades reading them
-    m_cc[7] = 100;
-    m_cc[10] = 64;
-    m_cc[11] = 127;
+    for(auto& cc : m_cc)
+    {
+      cc[7] = 100;
+      cc[10] = 64;
+      cc[11] = 127;
+    }
   }
 
   void reload(std::shared_ptr<GigFileInfo>&& info, double rate)
@@ -408,8 +411,7 @@ public:
           if(!paused)
           {
             const int v14 = data[1] | (data[2] << 7);
-            m_bend = (v14 - 8192) / 8192.0;
-            m_bendCh[channel] = m_bend;
+            m_bendCh[channel] = (v14 - 8192) / 8192.0;
           }
           break;
         }
@@ -417,50 +419,54 @@ public:
           switch(data[1])
           {
             case 64: // Sustain pedal: down from 64
-              m_cc[64] = data[2] & 127;
+              m_cc[channel][64] = data[2] & 127;
               if(data[2] >= 64)
                 m_pedal[channel] = true;
               else
                 pedal_up(instr, channel);
               break;
+            // The channel mode messages act on the notes of their channel,
+            // whatever channels the sampler listens to
             case 120: // All Sound Off
               for(auto& v : m_voices)
-                stop_voice(v);
-              clear_keys();
+                if(v.channel == channel)
+                  stop_voice(v);
+              clear_keys(channel);
               break;
             case 121: // Reset All Controllers (RP-015: the channel's bend,
                       // pressure, modulation, expression and pedals; not
                       // volume, pan nor the effect depths)
-              m_bend = 0.;
               m_bendCh[channel] = 0.;
-              m_cc[1] = 0;
-              m_cc[11] = 127;
+              m_cc[channel][1] = 0;
+              m_cc[channel][11] = 127;
               for(int c = 64; c <= 67; c++)
-                m_cc[c] = 0;
-              m_cc[128] = 0;
+                m_cc[channel][c] = 0;
+              m_cc[channel][128] = 0;
               pedal_up(instr, channel);
               break;
             case 123: // All Notes Off: a note-off for every key, so the
                       // sustain pedal still holds them (MIDI 1.0)
               for(auto& v : m_voices)
               {
-                if(m_pedal[v.channel] && v.playing && !v.released)
+                if(v.channel != channel)
+                  continue;
+                if(m_pedal[channel] && v.playing && !v.released)
                   v.sustained = true;
                 else
                   release(v);
               }
-              clear_keys();
+              clear_keys(channel);
               break;
             default:
               // Controller-driven layer crossfades read them
-              m_cc[data[1] & 127] = data[2] & 127;
+              m_cc[channel][data[1] & 127] = data[2] & 127;
               break;
           }
           break;
         }
         case libremidi::message_type::AFTERTOUCH:
           // Channel pressure, for the layer crossfades it drives
-          m_cc[128] = data[1] & 127;
+          m_cc[channel][128] = data[1] & 127;
           break;
         default:
           break;
@@ -512,7 +518,7 @@ public:
       const double glideSemis
           = voice.glide.advanceBlock(blockFrames, p.glide, m_sampleRate, p.glideType);
 
-      const double bend = p.perChannel ? m_bendCh[voice.channel] : m_bend;
+      const double bend = m_bendCh[voice.channel & 15];
       double semis = glideSemis + voice.randomSemis + bend * p.bendRange
                      + voice.pitchEnv.value;
       if(p.lfoDest == SamplerParams::LfoPitch)
@@ -564,7 +570,8 @@ public:
       }
       // gig: controller-driven layer crossfade
       if(region.xfadeSource >= 0)
-        fileGain *= gigCrossfadeGain(region, m_cc[std::min(region.xfadeSource, 128)]);
+        fileGain *= gigCrossfadeGain(
+            region, m_cc[voice.channel & 15][std::min(region.xfadeSource, 128)]);
       const double ratio = semitonesToRatio(semis);
 
       const double fenv = voice.filterEnv.advanceBlock(
@@ -788,6 +795,23 @@ private:
       l.sounding = -1;
     }
     m_pendingCount = 0;
+  }
+
+  // The keys of one channel are up, its gathered notes dropped
+  void clear_keys(int ch) noexcept
+  {
+    ch &= 15;
+    m_held[ch].reset();
+    m_sounded[ch].reset();
+    m_pedalKeys[ch].reset();
+    for(auto& l : m_lines)
+      if(l.sounding >= 0 && keyChannel(l.sounding) == ch)
+        l.sounding = -1;
+    int w = 0;
+    for(int i = 0; i < m_pendingCount; i++)
+      if(keyChannel(m_pending[i].key) != ch)
+        m_pending[w++] = m_pending[i];
+    m_pendingCount = w;
   }
 
   void pushHeld(Line& line, int k) noexcept
@@ -1531,6 +1555,7 @@ private:
         }
 
     // Chokes: any group this hit triggers cuts what currently sounds in it
+    // on the same channel (exclusive classes are per channel, as in SF2)
     for(int i = 0; i < regionCount; i++)
     {
       auto& region = instr.regions[i];
@@ -1539,7 +1564,7 @@ private:
       if(!regionMatches(region, matchNote, velocity))
         continue;
       for(auto& v : m_voices)
-        if(v.playing && !v.choked && v.region
+        if(v.playing && !v.choked && v.region && v.channel == (ch & 15)
            && v.region->chokeGroup == region.chokeGroup)
           choke(v, 0.3);
     }
@@ -1930,7 +1955,6 @@ public:
   float m_feedback[ControlCount][2]{};
 
   double m_sampleRate{48000.0};
-  double m_bend{};
   int64_t m_voiceCounter{};
   uint32_t m_rngState{0x9E3779B9};
   uint8_t m_rrCounter[128]{};
@@ -1951,7 +1975,7 @@ public:
   bool m_polyHasLast[16]{};
   double m_bendCh[16]{}; // per-channel pitch bend, for per-channel lines
   int64_t m_clock{};
-  uint8_t m_cc[129]{}; // CC values, then channel pressure
+  uint8_t m_cc[16][129]{}; // per channel: CC values, then channel pressure
   // Keys that sounded since struck: gates their release triggers, so that a
   // key a mono line never played (note priority, duophonic inner keys) does
   // not fire its release samples
