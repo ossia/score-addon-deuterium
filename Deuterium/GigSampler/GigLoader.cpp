@@ -500,12 +500,16 @@ ConvertedSample convertRawSampleData(
   // frame with the other half silent: keep only the real channel and let
   // the pan generator position it (FluidSynth model, halves the memory)
   const bool collapse = channels == 2 && takeChannel >= 0 && takeChannel <= 1;
-  const int outChannels = collapse ? 1 : std::max(1, channels);
+  // The voice plays two channels at most: a wider sample keeps its first
+  // two, front left and right in the WAVEFORMATEXTENSIBLE order, which is
+  // also what plays of a multichannel audio file
+  const int outChannels = collapse ? 1 : std::clamp(channels, 1, 2);
+  channels = std::max(1, channels);
 
   // The file libraries do not guarantee that LoadSampleData() caches as many
   // frames as the headers advertise (truncated / corrupt files): never trust
   // the header over the byte count actually returned.
-  const int64_t frameSize = int64_t(std::max(1, channels)) * (bitDepth / 8);
+  const int64_t frameSize = int64_t(channels) * (bitDepth / 8);
   totalSamples = std::min(totalSamples, rawSize / frameSize);
   if(totalSamples <= 0)
     return result;
@@ -517,90 +521,40 @@ ConvertedSample convertRawSampleData(
 
   const auto* raw = static_cast<const uint8_t*>(rawData);
 
+  // sample(n): the n-th sample of the interleaved data, as a double
+  const auto deinterleave = [&](auto sample) {
+    for(int c = 0; c < outChannels; c++)
+    {
+      const int64_t source = collapse ? takeChannel : c;
+      auto& out = out_data[c];
+      for(int64_t i = 0; i < totalSamples; i++)
+        out[i] = sample(i * channels + source);
+    }
+  };
+
   if(bitDepth == 16)
   {
     const auto* samples = reinterpret_cast<const int16_t*>(raw);
     constexpr double scale = 1.0 / 32768.0;
-    if(channels == 1)
-    {
-      for(int64_t i = 0; i < totalSamples; i++)
-        out_data[0][i] = samples[i] * scale;
-    }
-    else if(collapse)
-    {
-      for(int64_t i = 0; i < totalSamples; i++)
-        out_data[0][i] = samples[i * 2 + takeChannel] * scale;
-    }
-    else if(channels == 2)
-    {
-      for(int64_t i = 0; i < totalSamples; i++)
-      {
-        out_data[0][i] = samples[i * 2] * scale;
-        out_data[1][i] = samples[i * 2 + 1] * scale;
-      }
-    }
+    deinterleave([&](int64_t n) { return samples[n] * scale; });
   }
   else if(bitDepth == 24)
   {
     constexpr double scale = 1.0 / 8388608.0;
-    if(channels == 1)
-    {
-      for(int64_t i = 0; i < totalSamples; i++)
-      {
-        int32_t s = (int32_t)raw[i * 3] | ((int32_t)raw[i * 3 + 1] << 8)
-                    | ((int32_t)(int8_t)raw[i * 3 + 2] << 16);
-        out_data[0][i] = s * scale;
-      }
-    }
-    else if(collapse)
-    {
-      for(int64_t i = 0; i < totalSamples; i++)
-      {
-        const int64_t off = i * 6 + takeChannel * 3;
-        int32_t v = (int32_t)raw[off] | ((int32_t)raw[off + 1] << 8)
-                    | ((int32_t)(int8_t)raw[off + 2] << 16);
-        out_data[0][i] = v * scale;
-      }
-    }
-    else if(channels == 2)
-    {
-      for(int64_t i = 0; i < totalSamples; i++)
-      {
-        int64_t off = i * 6;
-        int32_t l = (int32_t)raw[off] | ((int32_t)raw[off + 1] << 8)
-                    | ((int32_t)(int8_t)raw[off + 2] << 16);
-        int32_t r = (int32_t)raw[off + 3] | ((int32_t)raw[off + 4] << 8)
-                    | ((int32_t)(int8_t)raw[off + 5] << 16);
-        out_data[0][i] = l * scale;
-        out_data[1][i] = r * scale;
-      }
-    }
+    deinterleave([&](int64_t n) {
+      const int64_t off = n * 3;
+      const int32_t v = (int32_t)raw[off] | ((int32_t)raw[off + 1] << 8)
+                        | ((int32_t)(int8_t)raw[off + 2] << 16);
+      return v * scale;
+    });
   }
   else if(bitDepth == 8)
   {
     constexpr double scale = 1.0 / 128.0;
-    const int offset = signed8 ? 0 : 128;
-    const auto s8 = [&](uint8_t v) {
-      return signed8 ? (double)(int8_t)v * scale : ((int)v - offset) * scale;
-    };
-    if(channels == 1)
-    {
-      for(int64_t i = 0; i < totalSamples; i++)
-        out_data[0][i] = s8(raw[i]);
-    }
-    else if(collapse)
-    {
-      for(int64_t i = 0; i < totalSamples; i++)
-        out_data[0][i] = s8(raw[i * 2 + takeChannel]);
-    }
-    else if(channels == 2)
-    {
-      for(int64_t i = 0; i < totalSamples; i++)
-      {
-        out_data[0][i] = s8(raw[i * 2]);
-        out_data[1][i] = s8(raw[i * 2 + 1]);
-      }
-    }
+    if(signed8)
+      deinterleave([&](int64_t n) { return (double)(int8_t)raw[n] * scale; });
+    else
+      deinterleave([&](int64_t n) { return ((int)raw[n] - 128) * scale; });
   }
 
   // Mid / side recordings: left = M + S, right = M - S

@@ -2082,3 +2082,114 @@ TEST_CASE("loader: gig_mid_side_samples_are_decoded", "[deuterium]")
     }
   }
 }
+
+// ---- Samples with more than two channels ----
+
+namespace
+{
+// A DLS whose one region plays a PCM sample of `channels` channels, channel
+// c holding the constant (c + 1) * 1000 (in 16-bit units)
+QString makeMultichannelDls(const QString& path, int channels, int bitDepth)
+{
+  DLS::File f;
+  const int bytes = bitDepth / 8;
+  DLS::Sample* smp = f.AddSample();
+  smp->FormatTag = DLS_WAVE_FORMAT_PCM;
+  smp->Channels = uint16_t(channels);
+  smp->BitDepth = uint16_t(bitDepth);
+  smp->BlockAlign = uint16_t(channels * bytes);
+  smp->FrameSize = uint16_t(channels * bytes);
+  smp->SamplesPerSecond = RATE;
+  smp->AverageBytesPerSecond = RATE * channels * bytes;
+  smp->Resize(FRAMES);
+  DLS::Instrument* ins = f.AddInstrument();
+  DLS::Region* rgn = ins->AddRegion();
+  rgn->SetKeyRange(0, 127);
+  rgn->SetSample(smp);
+  f.Save(path.toStdString());
+
+  std::vector<uint8_t> data;
+  for(int i = 0; i < FRAMES; i++)
+    for(int c = 0; c < channels; c++)
+    {
+      const int32_t v = (c + 1) * 1000 * (bitDepth == 24 ? 256 : 1);
+      for(int b = 0; b < bytes; b++)
+        data.push_back(uint8_t(v >> (8 * b)));
+    }
+  smp->SetPos(0);
+  smp->Write(data.data(), FRAMES);
+  return path;
+}
+
+// A 16-bit PCM wav of `channels` channels, same content
+QString makeMultichannelWav(const QString& path, int channels)
+{
+  using namespace sf2writer;
+  QByteArray fmt;
+  u16(fmt, 1);
+  u16(fmt, uint16_t(channels));
+  u32(fmt, RATE);
+  u32(fmt, RATE * 2 * channels);
+  u16(fmt, uint16_t(2 * channels));
+  u16(fmt, 16);
+  QByteArray smp;
+  for(int i = 0; i < FRAMES; i++)
+    for(int c = 0; c < channels; c++)
+      u16(smp, uint16_t((c + 1) * 1000));
+  QByteArray contents = chunk("fmt ", fmt) + chunk("data", smp);
+  QByteArray file;
+  fourcc(file, "RIFF");
+  u32(file, contents.size() + 4);
+  fourcc(file, "WAVE");
+  file.append(contents);
+  QFile out(path);
+  out.open(QIODevice::WriteOnly);
+  out.write(file);
+  out.close();
+  return path;
+}
+}
+
+// The voice plays the first two channels of a sample, as it does for an
+// audio file: a bank sample with more channels plays those two
+TEST_CASE("loader: samples_with_more_than_two_channels_play", "[deuterium]")
+{
+  for(auto [channels, bitDepth] : {std::pair{4, 16}, std::pair{3, 24}, std::pair{6, 8}})
+  {
+    INFO(channels << " channels, " << bitDepth << " bits");
+    const auto path = makeMultichannelDls(
+        tmp(QString("multichannel_%1_%2.dls").arg(channels).arg(bitDepth)), channels,
+        bitDepth);
+    auto info = loadGigFileMetadata(path);
+    REQUIRE(info);
+    auto loaded = loadGigFileSamples(info, RATE, {});
+    REQUIRE(loaded);
+    REQUIRE(loaded->instruments[0].regions.size() == 1);
+    const auto& data = loaded->instruments[0].regions[0].sample.data;
+    REQUIRE(data);
+    REQUIRE(data->size() == 2);
+    REQUIRE((*data)[0].size() == std::size_t(FRAMES));
+    // 8-bit RIFF samples are unsigned: the stored byte is offset by 128
+    const double unit = bitDepth == 8 ? 1. / 128. : 1. / 32768.;
+    const auto expected = [&](int c) {
+      if(bitDepth == 8)
+        return (uint8_t((c + 1) * 1000) - 128) * unit;
+      return (c + 1) * 1000 * unit;
+    };
+    CHECK(std::abs((*data)[0][10] - expected(0)) < 1e-6);
+    CHECK(std::abs((*data)[1][10] - expected(1)) < 1e-6);
+  }
+
+  // Plain audio files already decode every channel; the voice reads the
+  // first two
+  const auto wav = makeMultichannelWav(tmp("multichannel.wav"), 4);
+  auto info = loadGigFileMetadata(wav);
+  REQUIRE(info);
+  auto loaded = loadGigFileSamples(info, RATE, {});
+  REQUIRE(loaded);
+  const auto& data = loaded->instruments[0].regions[0].sample.data;
+  REQUIRE(data);
+  REQUIRE(data->size() >= 2);
+  CHECK(std::abs((*data)[0][10] - 1000. / 32768.) < 1e-4);
+  CHECK(std::abs((*data)[1][10] - 2000. / 32768.) < 1e-4);
+}
