@@ -1661,6 +1661,7 @@ TEST_CASE("node: release samples of sustained keys play when the pedal is lifted
     after += v.playing && v.region == &rel && v.note == 62 ? 1 : 0;
   CHECK(after == 1);
 }
+
 // Legato carries a sustained note on to the next key: that key holds it now
 TEST_CASE("node: a legato step from a sustained note follows the new key", "[deuterium]")
 {
@@ -1680,3 +1681,43 @@ TEST_CASE("node: a legato step from a sustained note follows the new key", "[deu
   CHECK(r.run(0.1) < silent);
 }
 
+// ---- Voice stealing ----
+
+TEST_CASE("node: voice stealing takes a released voice before a held one", "[deuterium]")
+{
+  NodeRig r{4.};
+  r.node->set_control(Polyphony, 2);
+  r.node->set_control(Release, ossia::vec2f{1.f, 0.f});
+  r.on(0, 60);
+  r.tick();
+  r.on(0, 62);
+  r.tick();
+  r.off(0, 62); // rings out a long release
+  r.tick();
+  r.on(0, 64);
+  r.run(0.05);
+  CHECK(sorted(r.sounding()) == std::vector<int>{60, 64});
+}
+
+// The stolen voice fades out over a few milliseconds: the output does not
+// jump when it is replaced
+TEST_CASE("node: a stolen voice fades out instead of being cut", "[deuterium]")
+{
+  NodeRig r{4.};
+  r.node->set_control(Polyphony, 1);
+  r.on(0, 60);
+  r.run(0.05);
+  const auto steady = renderTick(r);
+  const double level = std::abs(steady.l[frames - 1]);
+  REQUIRE(level > 0.05);
+  r.on(0, 62);
+  const auto b = renderTick(r);
+  double jump = std::abs(b.l[0] - steady.l[frames - 1]);
+  for(int i = 1; i < frames; i++)
+    jump = std::max(jump, std::abs(b.l[i] - b.l[i - 1]));
+  CHECK(jump < level / 10.);
+  // ...and is gone soon after
+  r.tick();
+  CHECK(r.playing() == 1);
+  CHECK(r.sounding() == std::vector<int>{62});
+}

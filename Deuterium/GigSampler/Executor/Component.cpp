@@ -80,6 +80,10 @@ class gigsampler_node final : public ossia::graph_node
 {
 public:
   static constexpr int max_voices = 64;
+  // Voices stolen at the polyphony cap fade out in slots of their own,
+  // beyond the cap
+  static constexpr int fading_voices = 32;
+  static constexpr double steal_fade_seconds = 0.005;
   static constexpr int max_regions = 4096;
 
   gigsampler_node(ossia::execution_state& st)
@@ -97,7 +101,7 @@ public:
       this->m_inlets.push_back(inlet);
     }
     this->m_outlets.push_back(audio_out = new ossia::audio_outlet);
-    m_voices.resize(max_voices);
+    m_voices.resize(max_voices + fading_voices);
     // MIDI of a tick is gathered here on the audio thread: no reallocation
     // for any reasonable amount of it
     m_midiScratch.reserve(1024);
@@ -1617,23 +1621,41 @@ private:
 
   gig_voice& allocate_voice() noexcept
   {
+    // Voices fading out (stolen, choked, cut by a mono line) are on their
+    // way out and do not count against the cap
     const int cap = std::clamp(m_params.polyphony, 1, max_voices);
     int active = 0;
     for(auto& v : m_voices)
-      if(v.playing)
+      if(v.playing && !v.choked)
         active++;
 
-    if(active < cap)
+    // At the cap: steal a voice already in its release before a held one,
+    // the oldest of them, and fade it out instead of cutting it
+    if(active >= cap)
+    {
+      gig_voice* victim = nullptr;
       for(auto& v : m_voices)
-        if(!v.playing)
-          return v;
+      {
+        if(!v.playing || v.choked)
+          continue;
+        if(!victim || (v.released && !victim->released)
+           || (v.released == victim->released && v.startOrder < victim->startOrder))
+          victim = &v;
+      }
+      if(victim)
+        choke(*victim, steal_fade_seconds);
+    }
 
-    // At the cap (or full pool): steal the oldest playing voice
-    gig_voice* oldest = nullptr;
     for(auto& v : m_voices)
-      if(v.playing && (!oldest || v.startOrder < oldest->startOrder))
-        oldest = &v;
-    return oldest ? *oldest : m_voices[0];
+      if(!v.playing)
+        return v;
+
+    // Every slot is taken by voices fading out: the closest to silence
+    gig_voice* quietest = nullptr;
+    for(auto& v : m_voices)
+      if(v.playing && v.choked && (!quietest || v.chokeGain < quietest->chokeGain))
+        quietest = &v;
+    return quietest ? *quietest : m_voices[0];
   }
 
   void start_voice(
