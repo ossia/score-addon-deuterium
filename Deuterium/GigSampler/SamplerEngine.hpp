@@ -97,7 +97,7 @@ struct SamplerParams
   };
   int polyGlideFrom{GlideFromNearest};
   // One line per MIDI channel for the mono modes (and pairing within each
-  // channel for the poly ones); per-channel pitch bend. MPE.
+  // channel for the poly ones). MPE.
   bool perChannel{false};
   float glide{0.f}; // seconds; the mono-style and poly glide / legato modes
   enum GlideType
