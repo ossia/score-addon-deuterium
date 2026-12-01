@@ -1571,14 +1571,14 @@ private:
 
     // Zone matching with round-robin/random alternation. The loader
     // precomputed the alternation groups (assignAlternationGroups), so the
-    // scan is linear; a small per-event cache keeps one pick per group.
-    struct GroupPick
+    // scan is linear; one pick per group for this strike, kept in a table
+    // indexed by group and stamped with the strike
+    if(++m_strike == 0)
     {
-      int group;
-      int pick;
-    };
-    GroupPick picks[32];
-    int pickCount = 0;
+      for(auto& g : m_groupPicks)
+        g = {};
+      m_strike = 1;
+    }
 
     for(int i = 0; i < regionCount; i++)
     {
@@ -1611,19 +1611,19 @@ private:
         continue;
       }
 
-      int pick = -1;
-      for(int k = 0; k < pickCount; k++)
-        if(picks[k].group == region.altGroup)
-        {
-          pick = picks[k].pick;
-          break;
-        }
-      if(pick < 0)
+      // The loader numbers the groups in region order, so the groups of the
+      // regions scanned here fit the table; past it, the first alternative
+      int pick = 0;
+      if(region.altGroup < max_regions)
       {
-        pick = pickAlternative(
-            region.altCount, policy, m_rrCounter[note & 127], m_rngState);
-        if(pickCount < 32)
-          picks[pickCount++] = {region.altGroup, pick};
+        auto& g = m_groupPicks[region.altGroup];
+        if(g.strike != m_strike)
+        {
+          g.strike = m_strike;
+          g.pick = (uint8_t)pickAlternative(
+              region.altCount, policy, m_rrCounter[note & 127], m_rngState);
+        }
+        pick = g.pick;
       }
 
       if(region.altIndex == pick)
@@ -1958,6 +1958,13 @@ public:
   int64_t m_voiceCounter{};
   uint32_t m_rngState{0x9E3779B9};
   uint8_t m_rrCounter[128]{};
+  struct GroupPick
+  {
+    uint32_t strike;
+    uint8_t pick;
+  };
+  GroupPick m_groupPicks[max_regions]{};
+  uint32_t m_strike{};
   uint8_t m_noteVelocity[16][128]{};
   int64_t m_noteOnClock[16][128]{};
   Line m_lines[fixedLines];

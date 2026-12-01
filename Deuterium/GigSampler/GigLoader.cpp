@@ -316,7 +316,11 @@ struct RawSampleBuffer
 // this at load time keeps the audio thread's note-on scan linear.
 void assignAlternationGroups(GigInstrument& instr)
 {
-  std::unordered_map<uint32_t, std::vector<int>> zones;
+  // Zones in the order of their first region: a group's number is never
+  // above the index of its first region, which is what bounds the
+  // executor's per-group table
+  std::unordered_map<uint32_t, std::size_t> zoneIndex;
+  std::vector<std::vector<int>> zones;
   for(std::size_t i = 0; i < instr.regions.size(); i++)
   {
     auto& r = instr.regions[i];
@@ -327,11 +331,14 @@ void assignAlternationGroups(GigInstrument& instr)
       continue;
     const uint32_t key = (uint32_t(r.keyLow) << 24) | (uint32_t(r.keyHigh) << 16)
                          | (uint32_t(r.velLow) << 8) | uint32_t(r.velHigh);
-    zones[key].push_back((int)i);
+    auto [it, added] = zoneIndex.try_emplace(key, zones.size());
+    if(added)
+      zones.emplace_back();
+    zones[it->second].push_back((int)i);
   }
 
   int group = 0;
-  for(auto& [key, members] : zones)
+  for(auto& members : zones)
   {
     if(members.size() <= 1)
       continue;
