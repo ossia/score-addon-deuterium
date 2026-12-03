@@ -2482,10 +2482,13 @@ loadMetadata_korg(const QString& filePath, int instrumentIndex)
       GigRegion region;
       region.keyLow = (uint8_t)std::clamp(keyLow, 0, 127);
       region.keyHigh = (uint8_t)keyHigh;
-      region.pitchTrack = rgn->Transpose;
+      // RLP1 original key MSB is "1: Non Transpose, 0: Transpose" (Trinity
+      // PBS manual); libgig stores that bit as-is under the name Transpose
+      region.pitchTrack = !rgn->Transpose;
       region.sample.midiUnityNote = std::min<uint32_t>(rgn->OriginalKey, 127);
       region.sample.fineTune = std::clamp<int>(rgn->Tune, -99, 99);
-      region.pan = (int8_t)std::clamp<int>(rgn->Pan, -64, 63);
+      // RLP1 pan is 0..127 with 64 at the centre, and the Trinity ignores it
+      region.pan = (int8_t)std::clamp<int>(rgn->Pan - 64, -64, 63);
       region.sample.sourceFile
           = index.resolve(rgn->FullSampleFileName(), sampleName);
       sanitizeRegion(region);
