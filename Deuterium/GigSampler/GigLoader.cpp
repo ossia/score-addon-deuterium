@@ -22,12 +22,14 @@
 #include <gig.h>
 
 #include <algorithm>
+#include <array>
 #include <bitset>
 #include <cmath>
 #include <cstring>
 #include <deque>
 #include <filesystem>
 #include <mutex>
+#include <numbers>
 #include <optional>
 #include <thread>
 #include <unordered_map>
@@ -2503,6 +2505,72 @@ loadMetadata_korg(const QString& filePath, int instrumentIndex)
   return info;
 }
 
+// Compressed KORG samples (SMD1 attribute bit 4, always 8-bit) are not
+// documented by KORG; this decoding was measured on the Trinity collection:
+// - each byte is a two's complement code for the *difference* to the
+//   previous sample, expanded through the mu = 255 law curve: the deltas of
+//   every sample loop then sum to zero (within 0.1 %), which no other curve,
+//   linear or G.711-segmented, comes close to
+// - the low nibble (compression ID, 0..5) does not change the curve but lifts
+//   how far up it the codes go; a 2^(-ID/2) gain levels both the peaks across
+//   IDs and the zones of a multisample against each other
+// - the encoder was open loop, so the integral random-walks: it is made leaky
+//   (a 10 Hz DC blocker folded into the integrator), loops are then closed
+//   exactly by spreading what is left of the seam over the loop
+// Returns little-endian 24-bit PCM, empty when there is nothing to decode.
+std::vector<uint8_t> decodeKorgCompressed(
+    const uint8_t* codes, int64_t count, int compressionId, uint32_t rate,
+    int64_t loopStart, int64_t loopEnd)
+{
+  std::vector<uint8_t> pcm;
+  if(!codes || count <= 0 || rate == 0)
+    return pcm;
+
+  std::array<double, 128> step;
+  for(int m = 0; m < 128; m++)
+    step[m] = (std::pow(256.0, m / 127.0) - 1.0) / 255.0;
+
+  // Half scale for the median sample: the louder ones keep their headroom
+  const double gain = 0.5 * std::exp2(-std::clamp(compressionId, 0, 15) / 2.0);
+  const double leak = 1.0 - 2.0 * std::numbers::pi * 10.0 / rate;
+
+  std::vector<double> y(count);
+  double acc = 0.;
+  for(int64_t i = 0; i < count; i++)
+  {
+    const int code = (int8_t)codes[i];
+    const double delta = code < 0 ? -step[std::min(-code, 127)] : step[code];
+    acc = acc * leak + delta * gain;
+    y[i] = acc;
+  }
+
+  // The sample after the loop's last one is the loop start again: whatever
+  // y[loopEnd] misses y[loopStart] by would click on every pass
+  if(loopStart >= 0 && loopEnd > loopStart && loopEnd < count)
+  {
+    const double seam = y[loopEnd] - y[loopStart];
+    const double len = double(loopEnd - loopStart);
+    for(int64_t i = loopStart; i < count; i++)
+      y[i] -= seam * std::min(1.0, (i - loopStart) / len);
+  }
+
+  double peak = 0.;
+  for(double v : y)
+    peak = std::max(peak, std::abs(v));
+  const double norm = peak > 1. ? 1. / peak : 1.;
+
+  pcm.resize(count * 3);
+  for(int64_t i = 0; i < count; i++)
+  {
+    const auto v = (int32_t)std::lround(
+        std::clamp(y[i] * norm, -1.0, 8388607.0 / 8388608.0) * 8388608.0);
+    pcm[i * 3] = uint8_t(v);
+    pcm[i * 3 + 1] = uint8_t(v >> 8);
+    pcm[i * 3 + 2] = uint8_t(v >> 16);
+  }
+  return pcm;
+}
+
 // Phase 2 for KORG: read each referenced .KSF once (they are shared between
 // KMPs of a bank), also picking up the loop points stored in the sample file
 bool collectRawBuffers_korg(
@@ -2535,34 +2603,43 @@ bool collectRawBuffers_korg(
       Korg::KSFSample ksf(src);
 
       const auto buf = ksf.LoadSampleData();
-      // libgig's IsCompressed() (attribute bit 0x10) misfires on plain-PCM
-      // Trinity files: trust the payload size instead — when it matches
-      // SamplePoints * frame size the data is raw PCM whatever the flag says.
-      const int64_t expected
-          = (int64_t)ksf.SamplePoints * std::max(1, ksf.FrameSize());
-      const bool rawPcm
-          = buf.pStart && expected > 0 && (int64_t)buf.Size >= expected;
-      if(!rawPcm && ksf.IsCompressed())
+      const bool compressed = ksf.IsCompressed();
+      // Only 8-bit mono compressed data has been seen (and decoded)
+      if(compressed && (ksf.BitDepth != 8 || ksf.Channels != 1))
       {
-        // Genuinely compressed Korg data is not implemented by libgig
         ksf.ReleaseSampleData();
         continue;
       }
       if(buf.pStart && buf.Size > 0)
       {
+        const bool hasLoop
+            = ksf.LoopEnd > ksf.LoopStart
+              && (int64_t)ksf.LoopEnd <= (int64_t)ksf.SamplePoints;
+
         RawSampleBuffer raw;
         const auto* bytes = static_cast<const uint8_t*>(buf.pStart);
-        raw.data.assign(bytes, bytes + buf.Size);
         raw.channels = std::max<int>(1, ksf.Channels);
-        raw.bitDepth = ksf.BitDepth;
-        raw.signed8 = true; // Korg 8-bit samples are signed
         raw.totalSamples = ksf.SamplePoints;
         raw.sourceRate = ksf.SampleRate;
+        if(compressed)
+        {
+          const int64_t count = std::min<int64_t>(ksf.SamplePoints, buf.Size);
+          raw.data = decodeKorgCompressed(
+              bytes, count, ksf.Attributes & 0x0F, ksf.SampleRate,
+              hasLoop ? ksf.LoopStart : -1, hasLoop ? ksf.LoopEnd : -1);
+          raw.bitDepth = 24;
+          raw.totalSamples = count;
+        }
+        else
+        {
+          raw.data.assign(bytes, bytes + buf.Size);
+          raw.bitDepth = ksf.BitDepth;
+          raw.signed8 = true; // Korg 8-bit samples are signed
+        }
         raw.regionIndices.push_back((int)regionIdx);
 
         region.sample.sampleRate = ksf.SampleRate;
-        if(ksf.LoopEnd > ksf.LoopStart
-           && (int64_t)ksf.LoopEnd <= (int64_t)ksf.SamplePoints)
+        if(hasLoop)
         {
           region.sample.hasLoop = true;
           region.sample.loopStart = ksf.LoopStart;
