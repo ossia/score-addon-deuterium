@@ -3,6 +3,7 @@
 
 #include <array>
 #include <atomic>
+#include <bitset>
 #include <memory>
 #include <string>
 #include <vector>
@@ -28,6 +29,25 @@ struct GigSample
   // SF2 sampleModes 3 / DLS release loops: loop while the note is held,
   // then play through the rest of the sample
   bool loopUntilRelease{false};
+
+  // What a bank that names its samples by file (SFZ) leaves to the sample
+  // file, resolved when phase 2 opens it. Frames count in the file's own
+  // rate; -1 = not given by the bank.
+  struct Deferred
+  {
+    // The bank sets no loop mode: the sample's own loop (wav smpl chunk)
+    // plays if it has one
+    bool loopFromFile{false};
+    // Loop points the bank gives; a looping region without them loops what
+    // the file says, or else the whole sample
+    int64_t loopStart{-1};
+    int64_t loopEnd{-1}; // inclusive, as SFZ counts it
+    // Last frame to play (SFZ end=), inclusive
+    int64_t end{-1};
+    // pitch_keycenter=sample: the root key is the file's smpl unity note
+    bool unityFromFile{false};
+  };
+  Deferred deferred;
 };
 
 struct GigRegion
@@ -93,6 +113,12 @@ struct GigRegion
   // Exact filter cutoff when the file specifies one (Hz); < 0 = use the
   // quantized vcfCutoff byte (gig / Hydrogen paths)
   float vcfCutoffHz{-1.f};
+  // On top of vcfCutoffHz (SFZ fil_keytrack / fil_keycenter / fil_veltrack):
+  // cents of cutoff per key away from the center key, and cents at full
+  // velocity
+  float vcfKeytrackCents{0.f};
+  int vcfKeycenter{60};
+  float vcfVeltrackCents{0.f};
 
   // SF2 default velocity->cutoff modulator amount in cents (0 = disabled;
   // banks can override it, including to 0); applies for velocities >= 64
@@ -117,6 +143,14 @@ struct GigRegion
   int chokeGroup{-1};        // regions sharing a group cut each other off
                              // (Hydrogen muteGroup, SF2 exclusiveClass,
                              //  DLS/gig KeyGroup); -1 = none
+  // Which group's strikes cut this region's voices, when it is not its own
+  // chokeGroup (SFZ off_by: a region can be cut by another group than the
+  // one it cuts); kChokedByOwnGroup = chokeGroup, kNeverChoked = none
+  static constexpr int kChokedByOwnGroup = -1;
+  static constexpr int kNeverChoked = -2;
+  int chokedBy{kChokedByOwnGroup};
+  // Fade of a cut voice, in seconds; < 0 = the engine's default
+  float chokeFade{-1.f};
   bool releaseTrigger{false}; // triggered on note-off instead of note-on
   int rrIndex{-1};           // alternation index within its zone (gig
                              // round-robin/random dimensions); -1 = none
@@ -132,6 +166,29 @@ struct GigRegion
   double eg1Decay2{-1.0};
   // gig release triggers: gain lost per second the note was held (0 = none)
   double releaseTriggerDecay{0.0};
+  // SFZ rt_decay: the same, in dB per second
+  double releaseTriggerDecayDb{0.0};
+
+  // SFZ keyswitches: the region plays only while the last keyswitch struck
+  // (GigInstrument::keyswitches) is within [swLow, swHigh]; -1 = always
+  int swLow{-1};
+  int swHigh{-1};
+
+  // SFZ locc / hicc: the region plays only while each controller is within
+  // its range, read on the channel of the note when it is struck
+  struct CcCondition
+  {
+    uint8_t cc{};
+    uint8_t low{};
+    uint8_t high{127};
+  };
+  std::vector<CcCondition> ccConditions;
+
+  // Regions only alternate (round-robin / random) with the regions of the
+  // same zone and the same family; -1 = all of the zone's regions. SFZ sets
+  // the header block a region came from, so that layered groups each pick
+  // their own alternative and keyswitched articulations do not mix.
+  int altFamily{-1};
 
   // gig filter, on top of vcfEnabled / vcfCutoff: the SamplerParams filter
   // type to use, the per-velocity cutoff factor, keyboard tracking around a
@@ -170,6 +227,14 @@ struct GigInstrument
   int32_t attenuation{0};
   int pitchbendRange{-1}; // semitones; < 0 = the bank does not say
   std::vector<GigRegion> regions;
+
+  // SFZ: the keys that switch articulations, and the one active on load
+  // (-1 = none until a keyswitch is struck)
+  std::bitset<128> keyswitches;
+  int defaultKeyswitch{-1};
+  // Controller values the instrument starts from (SFZ set_ccN), on every
+  // channel: {cc, value}
+  std::vector<std::pair<uint8_t, uint8_t>> ccDefaults;
 };
 
 struct GigFileInfo
@@ -217,8 +282,14 @@ std::vector<std::string> listInstrumentNames(
 // those instead
 bool isPlaceholderInstrumentName(const std::string& name);
 
+// Keeps what a bank file said within what playback can take: finite
+// envelope times and gains, sane tunings. Every loader runs its regions
+// through it.
+void sanitizeRegion(GigRegion& r);
+
 // Human-readable format family of a sample file, determined by content
-// sniffing with the extension as fallback: "GIG", "DLS", "SF2" or "Drumkit".
+// sniffing with the extension as fallback: "GIG", "DLS", "SF2", "KORG",
+// "SFZ", "Drumkit" or "Audio".
 QString formatName(const QString& filePath);
 
 // What a bank file says about who made it, read from its own metadata:
@@ -234,7 +305,8 @@ struct BankCredits
 BankCredits bankCredits(const QString& filePath);
 
 // The audio files a bank names outside of itself -- the layers of a Hydrogen
-// drumkit, the .KSF samples of a KORG .KMP -- relative to the bank's folder.
+// drumkit, the .KSF samples of a KORG .KMP, the samples and #included .sfz
+// files of an SFZ -- relative to the bank's folder.
 // Empty for self-contained banks (GIG, DLS, SF2) and plain audio files.
 std::vector<QString> externalSampleFiles(const QString& filePath);
 

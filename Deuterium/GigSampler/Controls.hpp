@@ -255,7 +255,7 @@ inline std::vector<Process::ControlInlet*> makeSamplerControls(QObject* parent)
 
   v[File] = new Process::FileChooser{
       QString{},
-      QStringLiteral("Sample banks (*.gig *.dls *.sf2 *.kmp *.xml *.wav *.flac "
+      QStringLiteral("Sample banks (*.gig *.dls *.sf2 *.sfz *.kmp *.xml *.wav *.flac "
                      "*.ogg *.aiff *.aif *.mp3)"),
       QStringLiteral("File"), id(File), parent};
 

@@ -1,6 +1,7 @@
 #include "GigLoader.hpp"
 
 #include "BankNames.hpp"
+#include "SfzLoader.hpp"
 
 #include <Media/AudioDecoder.hpp>
 #include <Media/MediaFileHandle.hpp>
@@ -46,6 +47,7 @@ enum class SampleFileFormat
   Sf2,
   Hydrogen,
   Korg,
+  Sfz,
   AudioFile
 };
 
@@ -67,6 +69,8 @@ SampleFileFormat formatForPath(const QString& filePath)
       return SampleFileFormat::Hydrogen;
     if(ext == "kmp")
       return SampleFileFormat::Korg;
+    if(ext == "sfz")
+      return SampleFileFormat::Sfz;
     if(isPlainAudioExtension(ext))
       return SampleFileFormat::AudioFile;
     return SampleFileFormat::Gig;
@@ -254,6 +258,8 @@ BankHandle openBank(const QString& path, SampleFileFormat format, bool keep)
   return h;
 }
 
+}
+
 // Envelope stage lengths end up as playback state: keep them finite and sane
 // whatever the file said. Mirrors the gig format's documented 0-60s range.
 void sanitizeRegion(GigRegion& r)
@@ -297,7 +303,19 @@ void sanitizeRegion(GigRegion& r)
   // out-of-range values from corrupt files would blow up the pitch ratio
   if(r.sample.midiUnityNote > 127)
     r.sample.midiUnityNote = 60;
+  r.releaseTriggerDecayDb = std::isfinite(r.releaseTriggerDecayDb)
+                                ? std::clamp(r.releaseTriggerDecayDb, 0., 200.)
+                                : 0.;
+  const auto cents = [](float c) { return std::isfinite(c) ? std::clamp(c, -12000.f, 12000.f) : 0.f; };
+  r.vcfKeytrackCents = cents(r.vcfKeytrackCents);
+  r.vcfVeltrackCents = cents(r.vcfVeltrackCents);
+  r.vcfKeycenter = std::clamp(r.vcfKeycenter, 0, 127);
+  if(!std::isfinite(r.chokeFade) || r.chokeFade > 100.f)
+    r.chokeFade = -1.f;
 }
+
+namespace
+{
 
 // Raw PCM read back from a file, one per unique source sample; regionIndices
 // lists every region referencing it (the decoded audio is shared)
@@ -322,7 +340,7 @@ void assignAlternationGroups(GigInstrument& instr)
   // Zones in the order of their first region: a group's number is never
   // above the index of its first region, which is what bounds the
   // executor's per-group table
-  std::unordered_map<uint32_t, std::size_t> zoneIndex;
+  std::unordered_map<uint64_t, std::size_t> zoneIndex;
   std::vector<std::vector<int>> zones;
   for(std::size_t i = 0; i < instr.regions.size(); i++)
   {
@@ -330,10 +348,13 @@ void assignAlternationGroups(GigInstrument& instr)
     r.altGroup = -1;
     r.altIndex = 0;
     r.altCount = 1;
-    if(r.muted || r.releaseTrigger)
+    if(r.muted)
       continue;
-    const uint32_t key = (uint32_t(r.keyLow) << 24) | (uint32_t(r.keyHigh) << 16)
-                         | (uint32_t(r.velLow) << 8) | uint32_t(r.velHigh);
+    // Release samples alternate among themselves; families never mix
+    const uint64_t zone = (uint64_t(r.keyLow) << 24) | (uint64_t(r.keyHigh) << 16)
+                          | (uint64_t(r.velLow) << 8) | uint64_t(r.velHigh);
+    const uint64_t key = zone | (uint64_t(r.releaseTrigger) << 32)
+                         | (uint64_t(uint32_t(r.altFamily + 1)) << 33);
     auto [it, added] = zoneIndex.try_emplace(key, zones.size());
     if(added)
       zones.emplace_back();
@@ -581,6 +602,7 @@ struct DecodedAudioFile
 {
   std::shared_ptr<ossia::audio_array> data;
   uint32_t rate{};
+  uint32_t sourceRate{}; // the file's own rate, before conversion
 };
 
 struct AudioCacheEntry
@@ -589,6 +611,7 @@ struct AudioCacheEntry
   FileStamp stamp;
   int targetRate{};
   uint32_t rate{};
+  uint32_t sourceRate{};
   std::size_t bytes{};
   std::shared_ptr<ossia::audio_array> data;
 };
@@ -625,7 +648,7 @@ cachedAudio(const std::string& path, const FileStamp& stamp, int targetRate)
     {
       auto hit = std::move(*it);
       c.entries.erase(it);
-      DecodedAudioFile res{hit.data, hit.rate};
+      DecodedAudioFile res{hit.data, hit.rate, hit.sourceRate};
       c.entries.push_front(std::move(hit));
       counters().audioHits.fetch_add(1, std::memory_order_relaxed);
       return res;
@@ -660,8 +683,8 @@ void cacheAudio(
     return true;
   });
 
-  c.entries.push_front({std::move(path), stamp, targetRate, decoded.rate, bytes,
-                        decoded.data});
+  c.entries.push_front({std::move(path), stamp, targetRate, decoded.rate,
+                        decoded.sourceRate, bytes, decoded.data});
   c.bytes += bytes;
   while(c.bytes > kMaxCachedAudioBytes && c.entries.size() > 1)
   {
@@ -765,7 +788,7 @@ std::optional<DecodedAudioFile> decodeWithDrwav(
     return std::nullopt;
 
   return DecodedAudioFile{
-      std::make_shared<ossia::audio_array>(std::move(out)), rate};
+      std::make_shared<ossia::audio_array>(std::move(out)), rate, rate};
 }
 
 std::optional<DecodedAudioFile> decodeAudioFile(
@@ -794,7 +817,9 @@ std::optional<DecodedAudioFile> decodeAudioFile(
     for(auto& sample : channel)
       if(!std::isfinite(sample))
         sample = 0.;
-  return DecodedAudioFile{std::move(arr), (uint32_t)targetRate};
+  const auto fileRate = dec->first.fileRate > 0 ? (uint32_t)dec->first.fileRate
+                                                : (uint32_t)targetRate;
+  return DecodedAudioFile{std::move(arr), (uint32_t)targetRate, fileRate};
 }
 
 std::optional<DecodedAudioFile> loadAudioFile(
@@ -2388,6 +2413,181 @@ bool loadSamples_hydrogen(
 }
 
 /////////////////////////////
+// SFZ
+/////////////////////////////
+
+// What an SFZ region may leave to its wav file: its rate, and the root key
+// and loop of its smpl chunk. Only the chunk headers are read.
+struct WavSamplerInfo
+{
+  uint32_t rate{};
+  int unityNote{-1};
+  bool hasLoop{};
+  uint32_t loopStart{};
+  uint32_t loopEnd{}; // inclusive, as the smpl chunk counts it
+};
+
+std::optional<WavSamplerInfo> readWavSamplerInfo(const QString& path)
+{
+  QFile f{path};
+  if(!f.open(QIODevice::ReadOnly))
+    return std::nullopt;
+  char hdr[12]{};
+  if(f.read(hdr, 12) != 12 || std::memcmp(hdr, "RIFF", 4) != 0
+     || std::memcmp(hdr + 8, "WAVE", 4) != 0)
+    return std::nullopt;
+
+  const auto u32 = [](const char* p) {
+    return uint32_t(uint8_t(p[0])) | (uint32_t(uint8_t(p[1])) << 8)
+           | (uint32_t(uint8_t(p[2])) << 16) | (uint32_t(uint8_t(p[3])) << 24);
+  };
+
+  WavSamplerInfo info;
+  bool fmt = false, smpl = false;
+  const qint64 size = f.size();
+  qint64 pos = 12;
+  // Bounded: a corrupt file must not make this walk forever
+  for(int chunks = 0; chunks < 64 && pos + 8 <= size && !(fmt && smpl); chunks++)
+  {
+    char ch[8];
+    if(!f.seek(pos) || f.read(ch, 8) != 8)
+      break;
+    const uint32_t len = u32(ch + 4);
+    if(std::memcmp(ch, "fmt ", 4) == 0 && len >= 8)
+    {
+      char b[8];
+      if(f.read(b, 8) != 8)
+        break;
+      info.rate = u32(b + 4);
+      fmt = true;
+    }
+    else if(std::memcmp(ch, "smpl", 4) == 0 && len >= 36)
+    {
+      char b[36 + 24];
+      const qint64 want = len >= 60 ? 60 : 36;
+      if(f.read(b, want) != want)
+        break;
+      const uint32_t unity = u32(b + 12);
+      if(unity <= 127)
+        info.unityNote = (int)unity;
+      if(u32(b + 28) > 0 && want == 60)
+      {
+        // The first loop; its type (forward, ping-pong, backward) is left to
+        // the bank, which says loop_mode and not the direction
+        info.loopStart = u32(b + 36 + 8);
+        info.loopEnd = u32(b + 36 + 12);
+        info.hasLoop = info.loopEnd > info.loopStart;
+      }
+      smpl = true;
+    }
+    pos += 8 + qint64(len) + (len & 1);
+  }
+  if(!fmt)
+    return std::nullopt;
+  return info;
+}
+
+// Phase 2 for SFZ: decode each sample file at the target rate, then settle
+// what the regions left to it: the root key, the loop, the end, all counted
+// in the file's frames and rescaled to the decoded ones.
+bool loadSamples_sfz(
+    GigFileInfo& info, int targetRate,
+    const std::shared_ptr<std::atomic<bool>>& cancelled)
+{
+  auto& destInstr = info.instruments[info.selectedInstrument];
+
+  struct FileInfo
+  {
+    std::optional<DecodedAudioFile> audio;
+    std::optional<WavSamplerInfo> wav;
+  };
+  std::unordered_map<std::string, FileInfo> files;
+
+  for(auto& region : destInstr.regions)
+  {
+    if(cancelled && cancelled->load(std::memory_order_relaxed))
+      return false;
+    auto& smp = region.sample;
+    if(smp.sourceFile.empty())
+      continue;
+
+    auto [it, added] = files.try_emplace(smp.sourceFile);
+    auto& file = it->second;
+    if(added)
+    {
+      const auto path = QString::fromStdString(smp.sourceFile);
+      try
+      {
+        file.audio = loadAudioFile(path, targetRate, cancelled);
+      }
+      catch(...)
+      {
+      }
+      const auto ext = QFileInfo(path).suffix().toLower();
+      if(file.audio && (ext == "wav" || ext == "w64" || ext == "wave"))
+        file.wav = readWavSamplerInfo(path);
+    }
+    if(!file.audio || !file.audio->data || file.audio->data->empty())
+      continue; // pruned with the other empty regions
+
+    smp.data = file.audio->data;
+    smp.sampleRate = file.audio->rate;
+    const int64_t frames = (int64_t)(*smp.data)[0].size();
+    if(frames <= 0)
+      continue;
+
+    const uint32_t sourceRate = file.audio->sourceRate > 0 ? file.audio->sourceRate
+                                : file.wav && file.wav->rate > 0 ? file.wav->rate
+                                                                 : file.audio->rate;
+    const double ratio
+        = sourceRate > 0 ? double(file.audio->rate) / double(sourceRate) : 1.;
+    const auto scaled = [&](int64_t f) {
+      return std::clamp<int64_t>(std::llround(double(f) * ratio), 0, frames);
+    };
+
+    const auto& def = smp.deferred;
+    if(def.unityFromFile && file.wav && file.wav->unityNote >= 0)
+      smp.midiUnityNote = (uint32_t)file.wav->unityNote;
+
+    // Loop: the bank's mode, or the file's loop when the bank sets none;
+    // the bank's points first, then the file's, then the whole sample
+    const bool fileLoop = file.wav && file.wav->hasLoop;
+    if(def.loopFromFile)
+      smp.hasLoop = fileLoop;
+    if(smp.hasLoop)
+    {
+      int64_t ls = def.loopStart >= 0 ? def.loopStart
+                   : fileLoop         ? (int64_t)file.wav->loopStart
+                                      : 0;
+      int64_t le = def.loopEnd >= 0 ? def.loopEnd
+                   : fileLoop       ? (int64_t)file.wav->loopEnd
+                                    : -1;
+      // SFZ and smpl ends are the last frame of the loop; the engine's is
+      // the frame after it
+      const int64_t start = scaled(ls);
+      const int64_t endExcl = le >= 0 ? scaled(le + 1) : frames;
+      smp.loopStart = (uint32_t)std::min<int64_t>(start, UINT32_MAX);
+      smp.loopEnd = (uint32_t)std::min<int64_t>(endExcl, UINT32_MAX);
+      smp.loopType = 0;
+      if(smp.loopEnd > frames)
+        smp.loopEnd = (uint32_t)frames;
+      if(smp.loopStart >= smp.loopEnd)
+        smp.hasLoop = false;
+    }
+
+    if(region.sampleStartOffset > 0)
+      region.sampleStartOffset
+          = (uint32_t)std::clamp<int64_t>(scaled(region.sampleStartOffset), 0, frames - 1);
+    if(def.end >= 0)
+    {
+      const int64_t lastExcl = std::clamp<int64_t>(scaled(def.end + 1), 1, frames);
+      region.sampleEndOffset = (uint32_t)(frames - lastExcl);
+    }
+  }
+  return true;
+}
+
+/////////////////////////////
 // KORG .KMP multisamples
 /////////////////////////////
 
@@ -2749,6 +2949,21 @@ std::vector<std::string> listInstruments(const QString& filePath)
       names.push_back(QFileInfo(filePath).completeBaseName().toStdString());
     return names;
   }
+  if(format == SampleFileFormat::Sfz)
+  {
+    // A fragment meant to be #included (a map of regions naming samples
+    // relative to another file, a block of controls) plays nothing alone.
+    // A bank of programs has one instrument per program.
+    if(auto parsed = parseSfz(filePath); parsed.info)
+    {
+      if(parsed.info->instruments.size() == 1)
+        names.push_back(parsed.info->name);
+      else
+        for(const auto& in : parsed.info->instruments)
+          names.push_back(in.name);
+    }
+    return names;
+  }
 
   try
   {
@@ -2780,6 +2995,7 @@ std::vector<std::string> listInstruments(const QString& filePath)
       }
       case SampleFileFormat::Hydrogen:
       case SampleFileFormat::Korg:
+      case SampleFileFormat::Sfz:
       case SampleFileFormat::AudioFile:
         // handled before the RIFF file is opened
         break;
@@ -2812,6 +3028,7 @@ listInstrumentNames(const QString& filePath, InstrumentNamesSource* source)
       break;
     case SampleFileFormat::Hydrogen:
     case SampleFileFormat::Korg:
+    case SampleFileFormat::Sfz:
     case SampleFileFormat::AudioFile:
       break;
   }
@@ -2861,6 +3078,8 @@ QString formatName(const QString& filePath)
       return QStringLiteral("Drumkit");
     case SampleFileFormat::Korg:
       return QStringLiteral("KORG");
+    case SampleFileFormat::Sfz:
+      return QStringLiteral("SFZ");
     case SampleFileFormat::AudioFile:
       return QStringLiteral("Audio");
     case SampleFileFormat::Gig:
@@ -2925,6 +3144,7 @@ BankCredits bankCredits(const QString& filePath)
         break;
       }
       case SampleFileFormat::Korg:
+      case SampleFileFormat::Sfz:
       case SampleFileFormat::AudioFile:
         break;
     }
@@ -2939,10 +3159,19 @@ BankCredits bankCredits(const QString& filePath)
 std::vector<QString> externalSampleFiles(const QString& filePath)
 {
   std::shared_ptr<GigFileInfo> info;
+  // Besides its samples, an SFZ needs the files it #includes
+  std::vector<QString> sfzFiles;
   try
   {
     switch(formatForPath(filePath))
     {
+      case SampleFileFormat::Sfz: {
+        auto parsed = parseSfz(filePath, {.keepMissingSamples = true});
+        info = std::move(parsed.info);
+        if(!parsed.sfzFiles.empty())
+          sfzFiles.assign(parsed.sfzFiles.begin() + 1, parsed.sfzFiles.end());
+        break;
+      }
       case SampleFileFormat::Hydrogen:
         info = loadMetadata_hydrogen(filePath, 0);
         break;
@@ -2964,6 +3193,15 @@ std::vector<QString> externalSampleFiles(const QString& filePath)
   const QDir dir = QFileInfo{filePath}.dir();
   QSet<QString> seen;
   std::vector<QString> files;
+  for(const auto& sfz : sfzFiles)
+  {
+    QString rel = dir.relativeFilePath(sfz);
+    if(!seen.contains(rel))
+    {
+      seen.insert(rel);
+      files.push_back(std::move(rel));
+    }
+  }
   for(const auto& instrument : info->instruments)
   {
     for(const auto& region : instrument.regions)
@@ -2994,6 +3232,17 @@ loadGigFileMetadata(const QString& filePath, int instrumentIndex)
         return loadMetadata_hydrogen(filePath, instrumentIndex);
       case SampleFileFormat::Korg:
         return loadMetadata_korg(filePath, instrumentIndex);
+      case SampleFileFormat::Sfz:
+        if(!sfzSupported())
+          qWarning() << "This build of the sampler does not read SFZ:" << filePath;
+      {
+        auto info = parseSfz(filePath).info;
+        // Out-of-range indices play silently until changed, as for the
+        // other multi-instrument formats
+        if(info)
+          info->selectedInstrument = instrumentIndex;
+        return info;
+      }
       case SampleFileFormat::AudioFile:
         return loadMetadata_audiofile(filePath);
       default:
@@ -3063,6 +3312,9 @@ std::shared_ptr<GigFileInfo> loadGigFileSamples(
         // Decodes external audio files directly; nothing to convert, but the
         // shared pruning of empty regions below still applies
         ok = loadSamples_hydrogen(*info, targetRate, cancelled);
+        break;
+      case SampleFileFormat::Sfz:
+        ok = loadSamples_sfz(*info, targetRate, cancelled);
         break;
       case SampleFileFormat::Korg:
         ok = collectRawBuffers_korg(*info, rawBuffers, cancelled);
