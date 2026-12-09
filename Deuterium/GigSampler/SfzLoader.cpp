@@ -771,15 +771,6 @@ std::filesystem::path toFsPath(const QString& s)
 #endif
 }
 
-QString fromFsPath(const std::filesystem::path& p)
-{
-#if defined(_WIN32)
-  return QString::fromStdWString(p.wstring());
-#else
-  return QString::fromStdString(p.string());
-#endif
-}
-
 struct ParsedSfz
 {
   Collector collector;
