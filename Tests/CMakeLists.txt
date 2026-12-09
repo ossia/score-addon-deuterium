@@ -40,8 +40,10 @@ function(add_deuterium_tool TESTNAME TESTSRCS)
   add_executable(${TESTNAME} ${TESTSRCS} ${ARGN}
     "${DEUTERIUM_ROOT}/Deuterium/GigSampler/BankNames.cpp"
     "${DEUTERIUM_ROOT}/Deuterium/GigSampler/GigLoader.cpp"
+    "${DEUTERIUM_ROOT}/Deuterium/GigSampler/SfzLoader.cpp"
     ${LIBGIG_SRCS}
   )
+  deuterium_add_sfz(${TESTNAME})
   setup_score_common_test_features(${TESTNAME})
   # The score PCH is compiled for the shared libraries (-fPIC); it cannot be
   # reused by a PIE test executable.
@@ -108,6 +110,13 @@ add_deuterium_test(Deuterium_ProcessModelTest
 )
 
 # The executor's node, driven without a document
+add_deuterium_test(Deuterium_SfzTest
+  "${CMAKE_CURRENT_SOURCE_DIR}/SfzTest.cpp"
+  "${DEUTERIUM_ROOT}/Deuterium/GigSampler/Controls.cpp"
+  "${DEUTERIUM_ROOT}/Deuterium/GigSampler/ProcessModel.cpp"
+  "${DEUTERIUM_ROOT}/Deuterium/GigSampler/ProcessModelSerialization.cpp"
+)
+
 add_deuterium_test(Deuterium_SamplerNodeTest
   "${CMAKE_CURRENT_SOURCE_DIR}/SamplerNodeTest.cpp"
   "${DEUTERIUM_ROOT}/Deuterium/GigSampler/Controls.cpp"
@@ -151,3 +160,28 @@ endif()
 add_deuterium_tool(Deuterium_PackTester
   "${CMAKE_CURRENT_SOURCE_DIR}/PackTester.cpp"
 )
+
+# Mutation fuzzer for the SFZ loader and playback (not run by ctest: it
+# needs seed .sfz folders). -DDEUTERIUM_SANITIZE_TOOLS=ON builds it, and the
+# pack tester, with UBSan and the standard library's assertions.
+# AddressSanitizer is not an option: Abseil changes the layout of its hash
+# tables under ASan, and the tools would disagree with libossia's Abseil;
+# run them under valgrind for memory errors instead.
+option(DEUTERIUM_SANITIZE_TOOLS "Build the deuterium test tools with sanitizers" OFF)
+if(DEUTERIUM_HAS_SFZ)
+  add_deuterium_tool(Deuterium_SfzFuzz
+    "${CMAKE_CURRENT_SOURCE_DIR}/SfzFuzz.cpp"
+    "${DEUTERIUM_ROOT}/Deuterium/GigSampler/Controls.cpp"
+    "${DEUTERIUM_ROOT}/Deuterium/GigSampler/ProcessModel.cpp"
+    "${DEUTERIUM_ROOT}/Deuterium/GigSampler/ProcessModelSerialization.cpp"
+  )
+endif()
+if(DEUTERIUM_SANITIZE_TOOLS AND NOT MSVC)
+  foreach(_tool Deuterium_SfzFuzz Deuterium_PackTester)
+    if(TARGET ${_tool})
+      target_compile_options(${_tool} PRIVATE -fsanitize=undefined -fno-omit-frame-pointer)
+      target_compile_definitions(${_tool} PRIVATE _GLIBCXX_ASSERTIONS)
+      target_link_options(${_tool} PRIVATE -fsanitize=undefined)
+    endif()
+  endforeach()
+endif()
