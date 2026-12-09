@@ -647,6 +647,8 @@ TEST_CASE("sfz: malformed banks", "[deuterium][sfz]")
   {
     writeText(dir.filePath("c.sfz"), R"(
 <region> sample=a.wav volume=1000 ampeg_release=1e30 pitch_keycenter=300 tune=1e9 pan=500
+  ampeg_delay=1e30 ampeg_hold=1e30 pitcheg_depth=1e30 pitcheg_delay=1e30 pitch_keytrack=1e9
+  pitchlfo_depth=1e30 pitchlfo_freq=1e30 pitchlfo_delay=1e30 cutoff=1e30 resonance=1e30
 )");
     auto info7 = parse(dir.filePath("c.sfz"));
   const auto& in = instrumentOf(info7);
@@ -657,6 +659,13 @@ TEST_CASE("sfz: malformed banks", "[deuterium][sfz]")
     CHECK(r.sample.midiUnityNote <= 127);
     CHECK(std::abs(r.pitchOffset) <= 60.);
     CHECK(r.pan == 63);
+    CHECK(r.eg1Delay <= 60.);
+    CHECK(r.eg1Hold <= 60.);
+    CHECK(r.eg2Delay <= 120.f);
+    CHECK(r.vibLfoDelay <= 120.f);
+    CHECK(r.vibLfoFreq <= 100.f);
+    CHECK(std::abs(r.keyScale) <= 12.);
+    CHECK(r.vcfCutoffHz <= 22000.f);
   }
 }
 

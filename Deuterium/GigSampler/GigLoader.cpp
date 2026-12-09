@@ -303,6 +303,30 @@ void sanitizeRegion(GigRegion& r)
   // out-of-range values from corrupt files would blow up the pitch ratio
   if(r.sample.midiUnityNote > 127)
     r.sample.midiUnityNote = 60;
+  // Delays and holds become sample counters: the formats with free-form
+  // numbers (SFZ) can say anything
+  r.eg1Delay = env(r.eg1Delay);
+  r.eg1Hold = env(r.eg1Hold);
+  const auto finite = [](float v, float lo, float hi, float def) {
+    return std::isfinite(v) ? std::clamp(v, lo, hi) : def;
+  };
+  r.eg2Delay = finite(r.eg2Delay, 0.f, 120.f, 0.f);
+  r.eg2Hold = finite(r.eg2Hold, 0.f, 120.f, 0.f);
+  r.vibLfoDelay = finite(r.vibLfoDelay, 0.f, 120.f, 0.f);
+  r.modLfoDelay = finite(r.modLfoDelay, 0.f, 120.f, 0.f);
+  r.vibLfoFreq = finite(r.vibLfoFreq, 0.f, 100.f, 4.f);
+  r.modLfoFreq = finite(r.modLfoFreq, 0.f, 100.f, 4.f);
+  r.vibLfoToPitch = finite(r.vibLfoToPitch, -12000.f, 12000.f, 0.f);
+  r.modLfoToPitch = finite(r.modLfoToPitch, -12000.f, 12000.f, 0.f);
+  r.modLfoToFc = finite(r.modLfoToFc, -12000.f, 12000.f, 0.f);
+  r.modLfoToVol = finite(r.modLfoToVol, -960.f, 960.f, 0.f);
+  r.modEnvToPitch = finite(r.modEnvToPitch, -12000.f, 12000.f, 0.f);
+  r.modEnvToFc = finite(r.modEnvToFc, -12000.f, 12000.f, 0.f);
+  if(r.vcfCutoffHz >= 0.f || !std::isfinite(r.vcfCutoffHz))
+    r.vcfCutoffHz = finite(r.vcfCutoffHz, 0.f, 22000.f, -1.f);
+  if(r.vcfQCb >= 0.f || !std::isfinite(r.vcfQCb))
+    r.vcfQCb = finite(r.vcfQCb, 0.f, 960.f, -1.f);
+  r.keyScale = std::isfinite(r.keyScale) ? std::clamp(r.keyScale, -12., 12.) : 1.;
   r.releaseTriggerDecayDb = std::isfinite(r.releaseTriggerDecayDb)
                                 ? std::clamp(r.releaseTriggerDecayDb, 0., 200.)
                                 : 0.;
