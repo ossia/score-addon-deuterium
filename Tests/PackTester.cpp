@@ -1,4 +1,5 @@
-// Crash-hunting scanner for sample libraries (GIG / DLS / SF2).
+// Crash-hunting scanner for sample libraries (GIG / DLS / SF2 / SFZ / KMP /
+// Hydrogen drumkits).
 //
 // Loads every sample file through the exact same code path score uses
 // (loadGigFileMetadata + loadGigFileSamples for every instrument of the
@@ -9,10 +10,13 @@
 //     paths            files or directories to scan (default:
 //                      ~/Documents/ossia/score/packages/samples)
 //     --metadata-only  skip sample data decoding (fast parser check)
+//     --sfz-report     for every .sfz: regions, samples it names that are
+//                      missing, keyswitches; no sample decoding
 //     --single <file>  internal: test one file in-process
 //     -j <N>           concurrent child processes (default 4)
 //     --timeout <sec>  per-file timeout (default 600)
 #include <Deuterium/GigSampler/GigLoader.hpp>
+#include <Deuterium/GigSampler/SfzLoader.hpp>
 #include <Deuterium/GigSampler/SamplerEngine.hpp>
 
 #include <QCoreApplication>
@@ -138,6 +142,11 @@ int testSingleFile(const QString& path, bool metadataOnly)
 {
   using namespace Deuterium::Gig;
 
+  // .sfz fragments meant to be #included by another .sfz (maps, control
+  // blocks) play nothing on their own: the library does not list them
+  if(formatName(path) == QStringLiteral("SFZ") && listInstruments(path).empty())
+    return Ok;
+
   auto meta = loadGigFileMetadata(path);
   if(!meta)
     return Unloadable;
@@ -224,12 +233,53 @@ int main(int argc, char** argv)
       singleFile = args[++i];
     else if(args[i] == "--metadata-only")
       metadataOnly = true;
+    else if(args[i] == "--sfz-report")
+      continue;
     else if(args[i] == "-j" && i + 1 < args.size())
       jobs = std::max(1, args[++i].toInt());
     else if(args[i] == "--timeout" && i + 1 < args.size())
       timeoutSecs = std::max(1, args[++i].toInt());
     else
       paths.push_back(args[i]);
+  }
+
+  if(args.contains("--sfz-report"))
+  {
+    QStringList sfzs;
+    for(const auto& p : paths)
+    {
+      QDirIterator it{p, {"*.sfz", "*.SFZ"}, QDir::Files, QDirIterator::Subdirectories};
+      while(it.hasNext())
+        sfzs.push_back(it.next());
+    }
+    sfzs.sort();
+    int playable = 0, fragments = 0, withMissing = 0;
+    for(const auto& f : sfzs)
+    {
+      using namespace Deuterium::Gig;
+      const auto all = parseSfz(f, {.keepMissingSamples = true});
+      const auto res = parseSfz(f);
+      if(!res.info)
+      {
+        fragments++;
+        std::printf("FRAGMENT %s (%d regions name missing samples)\n", qPrintable(f),
+                    all.missingSamples);
+        continue;
+      }
+      playable++;
+      const auto& in = res.info->instruments[0];
+      if(res.missingSamples > 0)
+        withMissing++;
+      std::printf(
+          "%-8s %s: %d regions, %d missing, %d files, %d keyswitches, %d cc defaults\n",
+          res.missingSamples ? "MISSING" : "OK", qPrintable(f), int(in.regions.size()),
+          res.missingSamples, int(res.sfzFiles.size()), int(in.keyswitches.count()),
+          int(in.ccDefaults.size()));
+    }
+    std::printf(
+        "\n%d playable, %d with missing samples, %d fragments\n", playable, withMissing,
+        fragments);
+    return 0;
   }
 
   // Child mode: test one file in this process
@@ -254,7 +304,7 @@ int main(int argc, char** argv)
       QDirIterator it{
           p,
           {"*.gig", "*.GIG", "*.dls", "*.DLS", "*.sf2", "*.SF2", "*.kmp",
-           "*.KMP", "drumkit.xml"},
+           "*.KMP", "*.sfz", "*.SFZ", "drumkit.xml"},
           QDir::Files,
           QDirIterator::Subdirectories};
       while(it.hasNext())
