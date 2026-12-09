@@ -2,3 +2,6 @@
 	path = 3rdparty/libgig-modified
 	url = https://github.com/jcelerier/libgig-modified.git
 	branch = score-deuterium
+[submodule "3rdparty/sfizioso"]
+	path = 3rdparty/sfizioso
+	url = https://github.com/rullopat/sfizioso.git

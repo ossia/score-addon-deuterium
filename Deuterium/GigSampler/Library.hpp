@@ -22,7 +22,7 @@ class LibraryHandler final
   QSet<QString> acceptedFiles() const noexcept override
   {
     return {
-        "gig", "dls", "sf2", "xml", "kmp",
+        "gig", "dls", "sf2", "xml", "kmp", "sfz",
         //        "wav", "flac", "ogg", "aiff", "aif", "mp3"
     };
   }
@@ -144,8 +144,21 @@ private:
                   parent.parentDirName.data(), parent.parentDirName.size())};
     }
 
-    return {format,
-            QString::fromUtf8(file.parentDirName.data(), file.parentDirName.size())};
+    // SFZ libraries keep their instruments in a "Programs" folder of the
+    // library's own: the library is what names them
+    const auto parentName
+        = QString::fromUtf8(file.parentDirName.data(), file.parentDirName.size());
+    if(format == QStringLiteral("SFZ")
+       && parentName.compare(QStringLiteral("Programs"), Qt::CaseInsensitive) == 0)
+    {
+      score::PathInfo parent{file.absolutePath};
+      if(parent.absolutePath != paths->packagesRoot)
+        return {format,
+                QString::fromUtf8(
+                    parent.parentDirName.data(), parent.parentDirName.size())};
+    }
+
+    return {format, parentName};
   }
 };
 
@@ -158,7 +171,7 @@ class DropHandler final : public Process::ProcessDropHandler
     // Plain audio files are deliberately absent: those drops belong to the
     // Sound process; audio files are still playable by dragging them from
     // this sampler's library section
-    return {"gig", "dls", "sf2", "xml", "kmp"};
+    return {"gig", "dls", "sf2", "xml", "kmp", "sfz"};
   }
 
   void dropPath(
@@ -167,7 +180,7 @@ class DropHandler final : public Process::ProcessDropHandler
   {
     const QFileInfo info{filename.absolute};
     const auto ext = info.suffix().toLower();
-    if(ext != "gig" && ext != "dls" && ext != "sf2" && ext != "kmp")
+    if(ext != "gig" && ext != "dls" && ext != "sf2" && ext != "kmp" && ext != "sfz")
     {
       // Of the .xml files, only Hydrogen drumkits are ours
       if(ext != "xml"

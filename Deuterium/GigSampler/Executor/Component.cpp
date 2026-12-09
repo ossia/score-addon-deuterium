@@ -130,6 +130,19 @@ public:
     for(auto& l : m_lines)
       l.hasPitch = false;
     std::fill(std::begin(m_polyHasLast), std::end(m_polyHasLast), false);
+
+    // What the instrument starts from: its controller values (SFZ set_cc)
+    // and its articulation
+    m_keyswitch = -1;
+    if(m_gigInfo && m_gigInfo->selectedInstrument >= 0
+       && m_gigInfo->selectedInstrument < std::ssize(m_gigInfo->instruments))
+    {
+      const auto& instr = m_gigInfo->instruments[m_gigInfo->selectedInstrument];
+      for(const auto& [cc, value] : instr.ccDefaults)
+        for(auto& channel : m_cc)
+          channel[cc & 127] = value & 127;
+      m_keyswitch = instr.defaultKeyswitch;
+    }
   }
 
   void set_control(int control, const ossia::value& v)
@@ -893,7 +906,7 @@ private:
 
   // Whether any region would sound this key: a key with no mapped region is
   // a no-op, and in particular must not choke what plays
-  bool keyPlayable(const GigInstrument& instr, int note, int velocity) const noexcept
+  bool keyPlayable(const GigInstrument& instr, int ch, int note, int velocity) const noexcept
   {
     const int matchNote
         = m_params.chromatic ? std::clamp(m_params.chromaticRoot, 0, 127) : note;
@@ -902,7 +915,7 @@ private:
     {
       auto& region = instr.regions[i];
       if(!region.muted && !region.releaseTrigger
-         && regionMatches(region, matchNote, velocity))
+         && regionMatches(region, ch, matchNote, velocity))
         return true;
     }
     return false;
@@ -923,6 +936,9 @@ private:
     m_held[ch].set(note);
     m_noteVelocity[ch][note] = (uint8_t)velocity;
     m_noteOnClock[ch][note] = m_clock;
+    // A keyswitch selects the articulation of the notes struck after it
+    if(instr.keyswitches.test(note))
+      m_keyswitch = note;
     dispatch_note_on(instr, ch, note, velocity);
   }
 
@@ -1049,15 +1065,20 @@ private:
                               ? std::clamp(m_params.chromaticRoot, 0, 127)
                               : note;
     const int regionCount = std::min<int>(instr.regions.size(), max_regions);
+    nextStrike();
+    bool cycled = false;
     for(int i = 0; i < regionCount; i++)
     {
       auto& region = instr.regions[i];
       if(!region.releaseTrigger || region.muted)
         continue;
-      if(!regionMatches(region, matchNote, velocity))
+      if(!regionMatches(region, ch, matchNote, velocity))
         continue;
-      start_voice(region, ch, note, matchNote, velocity, true, {});
+      if(isPicked(region, m_rrReleaseCounter[note & 127], cycled))
+        start_voice(region, ch, note, matchNote, velocity, true, {});
     }
+    if(cycled)
+      m_rrReleaseCounter[note & 127]++;
   }
 
   // A voice's key went up: the sustain pedal of its channel holds it
@@ -1140,7 +1161,7 @@ private:
   {
     const auto& p = m_params;
     // A key with no region: the line stays where it is
-    if(!keyPlayable(instr, note, velocity))
+    if(!keyPlayable(instr, ch, note, velocity))
       return;
     // The poly modes' dynamic lines keep no state besides their voices
     Line scratch;
@@ -1376,7 +1397,9 @@ private:
     int lastStruck[16];
     std::fill(std::begin(lastStruck), std::end(lastStruck), -1);
     for(int i = 0; i < n; i++)
-      if(keyPlayable(instr, keyNote(chord[i].key), chord[i].velocity))
+      if(keyPlayable(
+             instr, keyChannel(chord[i].key), keyNote(chord[i].key),
+             chord[i].velocity))
         lastStruck[lineGroup(keyChannel(chord[i].key))] = keyNote(chord[i].key);
 
     if(p.voiceMode != SamplerParams::PolyGlide && p.voiceMode != SamplerParams::PolyLegato)
@@ -1495,7 +1518,7 @@ private:
         move_line(instr, sources[pair[i]].line, ch, note, vel, true, true, true);
         continue;
       }
-      if(!keyPlayable(instr, note, vel))
+      if(!keyPlayable(instr, ch, note, vel))
         continue;
       VoiceStart s;
       s.line = newLine();
@@ -1537,7 +1560,7 @@ private:
 
     const int regionCount = std::min<int>(instr.regions.size(), max_regions);
 
-    if(!keyPlayable(instr, note, velocity))
+    if(!keyPlayable(instr, ch, note, velocity))
       return;
 
     // Note-offs ignored: a new strike of a key releases the previous one, or
@@ -1561,33 +1584,53 @@ private:
       auto& region = instr.regions[i];
       if(region.muted || region.releaseTrigger || region.chokeGroup < 0)
         continue;
-      if(!regionMatches(region, matchNote, velocity))
+      if(!regionMatches(region, ch, matchNote, velocity))
         continue;
       for(auto& v : m_voices)
         if(v.playing && !v.choked && v.region && v.channel == (ch & 15)
-           && v.region->chokeGroup == region.chokeGroup)
-          choke(v, 0.3);
+           && chokedByGroup(*v.region) == region.chokeGroup)
+          choke(v, v.region->chokeFade >= 0.f ? v.region->chokeFade : 0.3);
     }
 
     // Zone matching with round-robin/random alternation. The loader
     // precomputed the alternation groups (assignAlternationGroups), so the
     // scan is linear; one pick per group for this strike, kept in a table
     // indexed by group and stamped with the strike
+    nextStrike();
+    bool cycled = false;
+    for(int i = 0; i < regionCount; i++)
+    {
+      auto& region = instr.regions[i];
+      if(region.muted || region.releaseTrigger)
+        continue;
+      if(!regionMatches(region, ch, matchNote, velocity))
+        continue;
+      if(isPicked(region, m_rrCounter[note & 127], cycled))
+        start_voice(region, ch, note, matchNote, velocity, false, s);
+    }
+    // Every group of the strike reads the same count: layered groups cycle
+    // in step, whatever their number
+    if(cycled)
+      m_rrCounter[note & 127]++;
+  }
+
+  void nextStrike() noexcept
+  {
     if(++m_strike == 0)
     {
       for(auto& g : m_groupPicks)
         g = {};
       m_strike = 1;
     }
+  }
 
-    for(int i = 0; i < regionCount; i++)
+  // Whether a matching region is the alternative of its group this strike
+  // plays. counter: the strike's round-robin count for the key; cycled is
+  // set when a group took its pick from it.
+  bool isPicked(const GigRegion& region, uint32_t counter, bool& cycled) noexcept
+  {
+    const auto& p = m_params;
     {
-      auto& region = instr.regions[i];
-      if(region.muted || region.releaseTrigger)
-        continue;
-      if(!regionMatches(region, matchNote, velocity))
-        continue;
-
       int policy = 0;
       switch(p.roundRobin)
       {
@@ -1606,10 +1649,7 @@ private:
       }
 
       if(policy == 0 || region.altGroup < 0 || region.altCount <= 1)
-      {
-        start_voice(region, ch, note, matchNote, velocity, false, s);
-        continue;
-      }
+        return true;
 
       // The loader numbers the groups in region order, so the groups of the
       // regions scanned here fit the table; past it, the first alternative
@@ -1620,15 +1660,30 @@ private:
         if(g.strike != m_strike)
         {
           g.strike = m_strike;
-          g.pick = (uint8_t)pickAlternative(
-              region.altCount, policy, m_rrCounter[note & 127], m_rngState);
+          if(policy == SamplerParams::RRCycle)
+          {
+            g.pick = uint8_t(counter % region.altCount);
+            cycled = true;
+          }
+          else
+          {
+            uint8_t unused{};
+            g.pick = (uint8_t)pickAlternative(
+                region.altCount, policy, unused, m_rngState);
+          }
         }
         pick = g.pick;
       }
-
-      if(region.altIndex == pick)
-        start_voice(region, ch, note, matchNote, velocity, false, s);
+      return region.altIndex == pick;
     }
+  }
+
+  // The group whose strikes cut a region's voices, -1 for none
+  static int chokedByGroup(const GigRegion& r) noexcept
+  {
+    if(r.chokedBy == GigRegion::kChokedByOwnGroup)
+      return r.chokeGroup;
+    return r.chokedBy >= 0 ? r.chokedBy : -1;
   }
 
   void choke(gig_voice& v, double seconds) noexcept
@@ -1637,10 +1692,19 @@ private:
     v.chokeSeconds = std::max(0., seconds);
   }
 
-  bool regionMatches(const GigRegion& r, int note, int velocity) const noexcept
+  bool regionMatches(const GigRegion& r, int ch, int note, int velocity) const noexcept
   {
     if(note < r.keyLow || note > r.keyHigh)
       return false;
+    // Articulation (SFZ keyswitches) and controller conditions (locc / hicc)
+    if(r.swLow >= 0 && (m_keyswitch < r.swLow || m_keyswitch > r.swHigh))
+      return false;
+    for(const auto& c : r.ccConditions)
+    {
+      const int v = m_cc[ch & 15][c.cc & 127];
+      if(v < c.low || v > c.high)
+        return false;
+    }
     return velocityZoneGain(r, velocity, m_params.velXfade) > 0.;
   }
 
@@ -1706,6 +1770,15 @@ private:
       const double held
           = double(m_clock - m_noteOnClock[ch & 15][note & 127]) / m_sampleRate;
       gigGain *= std::max(0., 1. - region.releaseTriggerDecay * held);
+    }
+    // SFZ rt_decay: the same in dB per second
+    if(fromRelease && region.releaseTriggerDecayDb > 0.)
+    {
+      const double held
+          = double(m_clock - m_noteOnClock[ch & 15][note & 127]) / m_sampleRate;
+      gigGain *= std::pow(10.0, -region.releaseTriggerDecayDb * held / 20.0);
+      if(gigGain < 1e-4) // -80 dB: not worth a voice
+        gigGain = 0.;
     }
     if(gigGain <= 0.)
       return;
@@ -1847,7 +1920,18 @@ private:
         if(!region.vcfEnabled)
           voice.cutoffBaseHz = 19912.; // 13500 cents, the SF2 open default
         else if(region.vcfCutoffHz >= 0.f)
+        {
           voice.cutoffBaseHz = region.vcfCutoffHz;
+          // SFZ keyboard and velocity tracking, in cents
+          if(region.vcfKeytrackCents != 0.f || region.vcfVeltrackCents != 0.f)
+          {
+            const double cents
+                = region.vcfKeytrackCents * (pitchKey - region.vcfKeycenter)
+                  + region.vcfVeltrackCents * (effVel / 127.0);
+            voice.cutoffBaseHz = std::clamp(
+                region.vcfCutoffHz * std::exp2(cents / 1200.0), 10., 22000.);
+          }
+        }
         else
         {
           // gig: velocity factor and keyboard tracking scale the cutoff
@@ -1957,7 +2041,11 @@ public:
   double m_sampleRate{48000.0};
   int64_t m_voiceCounter{};
   uint32_t m_rngState{0x9E3779B9};
-  uint8_t m_rrCounter[128]{};
+  // Round-robin count per key, of the strikes and of the release samples
+  uint32_t m_rrCounter[128]{};
+  uint32_t m_rrReleaseCounter[128]{};
+  // Last keyswitch struck (SFZ articulations), -1 = none
+  int m_keyswitch{-1};
   struct GroupPick
   {
     uint32_t strike;
