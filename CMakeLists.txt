@@ -75,6 +75,13 @@ set(SRCS
 
 add_library(${PROJECT_NAME} ${SRCS} ${HDRS})
 
+# The plug-in is always the library being built. In-tree builds get this
+# from the DEFINE_SYMBOL of score's setup; SDK builds do not, and the score
+# SDK now ships its own score_addon_deuterium_export.h, which then takes the
+# "using this library" branch: the E_SIGNAL bodies of ProcessModel would be
+# defined nowhere (undefined symbols at the Windows link).
+target_compile_definitions(${PROJECT_NAME} PRIVATE SCORE_ADDON_DEUTERIUM_EXPORTS=1)
+
 # SFZ: the parser of sfizioso (an MPE fork of sfizz), compiled into the
 # plugin like libgig. It needs Abseil (in-tree builds have libossia's),
 # SIMDe headers and a ghc::filesystem-style <ghc/fs_std.hpp>, which a
