@@ -4,6 +4,7 @@
 #include <Deuterium/GigSampler/SamplerEngine.hpp>
 
 #include <QDir>
+#include <QFile>
 #include <QFileInfo>
 #include <QHash>
 #include <QRegularExpression>
@@ -15,7 +16,9 @@
 
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <cmath>
+#include <limits>
 #include <filesystem>
 #include <map>
 #include <optional>

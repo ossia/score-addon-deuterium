@@ -63,7 +63,6 @@ set(SRCS
   "${CMAKE_CURRENT_SOURCE_DIR}/Deuterium/GigSampler/BankNames.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/Deuterium/GigSampler/Controls.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/Deuterium/GigSampler/GigLoader.cpp"
-  "${CMAKE_CURRENT_SOURCE_DIR}/Deuterium/GigSampler/SfzLoader.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/Deuterium/GigSampler/ProcessFactory.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/Deuterium/GigSampler/ProcessModel.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/Deuterium/GigSampler/ProcessModelSerialization.cpp"
@@ -192,34 +191,42 @@ using fstream = std::fstream;
 ]=])
 endif()
 
-# Adds the sfizioso parser to a target that compiles SfzLoader.cpp (the
-# plugin, and the tests that build the loader from source)
+# The SFZ loader and the sfizioso parser are an object library of their
+# own: only they see sfizz's headers (it has a Range.h, a Config.h, a
+# Layer.h... that must not shadow anyone else's), whatever the generator
+# does with per-source properties. The plugin and the tests link it; without
+# SFZ support they compile the loader's stub instead.
+set(DEUTERIUM_ROOT_DIR "${CMAKE_CURRENT_SOURCE_DIR}")
 function(deuterium_add_sfz _target)
   target_compile_definitions(${_target} PRIVATE DEUTERIUM_HAS_SFZ=${DEUTERIUM_HAS_SFZ})
   if(NOT DEUTERIUM_HAS_SFZ)
+    target_sources(${_target} PRIVATE "${DEUTERIUM_SFZ_LOADER}")
     return()
   endif()
-  target_sources(${_target} PRIVATE ${SFIZIOSO_PARSER_SRCS})
-  # Only these files see sfizz's headers: it has a Range.h, a Config.h,
-  # a Layer.h... that must not shadow anyone else's
-  set(_sfz_includes
-    "${SFIZIOSO_DIR}/src/sfizz/parser"
-    "${SFIZIOSO_DIR}/src/sfizz"
-    "${SFIZIOSO_DIR}/src"
-    "${SFIZIOSO_COMPAT_DIR}"
-    "${DEUTERIUM_SIMDE_INCLUDE_DIR}")
-  set_source_files_properties(${SFIZIOSO_PARSER_SRCS} "${DEUTERIUM_SFZ_LOADER}"
-    TARGET_DIRECTORY ${_target}
-    PROPERTIES
-      INCLUDE_DIRECTORIES "${_sfz_includes}"
-      SKIP_UNITY_BUILD_INCLUSION ON)
-  if(NOT MSVC)
-    # Third-party code: its warnings are not ours to fix
-    set_source_files_properties(${SFIZIOSO_PARSER_SRCS}
-      TARGET_DIRECTORY ${_target}
-      PROPERTIES COMPILE_OPTIONS "-w")
+
+  if(NOT TARGET deuterium_sfz)
+    add_library(deuterium_sfz OBJECT ${SFIZIOSO_PARSER_SRCS} "${DEUTERIUM_SFZ_LOADER}")
+    set_target_properties(deuterium_sfz PROPERTIES
+      UNITY_BUILD OFF
+      POSITION_INDEPENDENT_CODE ON
+      DISABLE_PRECOMPILE_HEADERS ON)
+    target_include_directories(deuterium_sfz PRIVATE
+      "${SFIZIOSO_DIR}/src/sfizz/parser"
+      "${SFIZIOSO_DIR}/src/sfizz"
+      "${SFIZIOSO_DIR}/src"
+      "${SFIZIOSO_COMPAT_DIR}"
+      "${DEUTERIUM_SIMDE_INCLUDE_DIR}"
+      "${DEUTERIUM_ROOT_DIR}")
+    target_compile_definitions(deuterium_sfz PRIVATE DEUTERIUM_HAS_SFZ=1)
+    target_link_libraries(deuterium_sfz PRIVATE
+      absl::strings absl::flat_hash_map
+      score_lib_base score_plugin_engine score_plugin_media)
+    if(NOT MSVC)
+      # Third-party code: its warnings are not ours to fix
+      set_source_files_properties(${SFIZIOSO_PARSER_SRCS} PROPERTIES COMPILE_OPTIONS "-w")
+    endif()
   endif()
-  target_link_libraries(${_target} PRIVATE absl::strings absl::flat_hash_map)
+  target_link_libraries(${_target} PRIVATE deuterium_sfz absl::strings absl::flat_hash_map)
 endfunction()
 
 deuterium_add_sfz(${PROJECT_NAME})

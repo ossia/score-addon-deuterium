@@ -40,7 +40,6 @@ function(add_deuterium_tool TESTNAME TESTSRCS)
   add_executable(${TESTNAME} ${TESTSRCS} ${ARGN}
     "${DEUTERIUM_ROOT}/Deuterium/GigSampler/BankNames.cpp"
     "${DEUTERIUM_ROOT}/Deuterium/GigSampler/GigLoader.cpp"
-    "${DEUTERIUM_ROOT}/Deuterium/GigSampler/SfzLoader.cpp"
     ${LIBGIG_SRCS}
   )
   deuterium_add_sfz(${TESTNAME})
