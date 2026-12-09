@@ -147,10 +147,10 @@ struct Collector final : sfz::ParserListener
         break;
       }
       case hash("note_offset"):
-        noteOffset = readValue<int32_t>(op, 0, -127, 127);
+        noteOffset = readValue<int32_t>(op, 0, -127, 127, sfz::kEnforceBounds);
         break;
       case hash("octave_offset"):
-        octaveOffset = readValue<int32_t>(op, 0, -10, 10);
+        octaveOffset = readValue<int32_t>(op, 0, -10, 10, sfz::kEnforceBounds);
         break;
       case hash("set_cc&"):
         if(!op.parameters.empty() && op.parameters.back() < 128)

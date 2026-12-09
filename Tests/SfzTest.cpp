@@ -618,6 +618,15 @@ TEST_CASE("sfz: malformed banks", "[deuterium][sfz]")
     REQUIRE(res.info);
     CHECK(res.info->instruments[0].regions.size() == 1);
   }
+  SECTION("huge key offsets")
+  {
+    writeText(dir.filePath("o.sfz"), R"(
+<control> octave_offset=-2147483648 note_offset=99999999999
+<region> sample=a.wav key=60
+)");
+    // Clamped offsets push the key off the keyboard: nothing to play, no UB
+    (void)parseSfz(dir.filePath("o.sfz"));
+  }
   SECTION("defines that expand forever")
   {
     // A library scan must not hang on these
