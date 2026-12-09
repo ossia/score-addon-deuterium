@@ -618,6 +618,20 @@ TEST_CASE("sfz: malformed banks", "[deuterium][sfz]")
     REQUIRE(res.info);
     CHECK(res.info->instruments[0].regions.size() == 1);
   }
+  SECTION("defines that expand forever")
+  {
+    // A library scan must not hang on these
+    writeText(dir.filePath("d.sfz"), R"(
+#define $a $a
+#define $b $b$b
+<region> sample=a.wav key=$a
+<region> sample=a.wav key=$b
+<region> sample=a.wav key=60
+)");
+    auto res = parseSfz(dir.filePath("d.sfz"));
+    REQUIRE(res.info);
+    CHECK(res.info->instruments[0].regions.size() >= 1);
+  }
   SECTION("empty and inverted ranges")
   {
     writeText(dir.filePath("r.sfz"), R"(

@@ -130,11 +130,45 @@ else()
   message(STATUS "score-addon-deuterium: sfizioso submodule not initialized, SFZ support disabled")
 endif()
 
+# sfizz expands $variables until none is left: "#define $a $a" never ends,
+# "#define $a $a$a" doubles forever. Banks come from anywhere, and a
+# library scan must not hang on one: a copy of the parser with the
+# expansion bounded is what gets compiled.
+set(_sfz_parser_src "${SFIZIOSO_DIR}/src/sfizz/parser/Parser.cpp")
+set(_sfz_parser_patched "${CMAKE_CURRENT_BINARY_DIR}/sfizioso-patched/Parser.cpp")
+if(EXISTS "${_sfz_parser_src}")
+  file(READ "${_sfz_parser_src}" _sfz_parser)
+  string(REPLACE
+    "bool keepExpanding = true;"
+    "bool keepExpanding = true;\n    int deuteriumPasses = 0; // score-addon-deuterium: bounded expansion"
+    _sfz_patched "${_sfz_parser}")
+  string(REPLACE
+    "keepExpanding = numExpansions > 0;"
+    "keepExpanding = numExpansions > 0 && ++deuteriumPasses < 16 && dst.size() < 65536;"
+    _sfz_patched "${_sfz_patched}")
+  string(FIND "${_sfz_patched}" "deuteriumPasses < 16" _sfz_found)
+  string(FIND "${_sfz_patched}" "int deuteriumPasses" _sfz_found_decl)
+  if(_sfz_found EQUAL -1 OR _sfz_found_decl EQUAL -1)
+    message(WARNING "score-addon-deuterium: sfizioso's Parser.cpp changed, "
+                    "$variable expansion is not bounded")
+    set(_sfz_parser_patched "${_sfz_parser_src}")
+  else()
+    set(_sfz_previous "")
+    if(EXISTS "${_sfz_parser_patched}")
+      file(READ "${_sfz_parser_patched}" _sfz_previous)
+    endif()
+    if(NOT _sfz_previous STREQUAL _sfz_patched)
+      file(WRITE "${_sfz_parser_patched}" "${_sfz_patched}")
+    endif()
+  endif()
+  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_sfz_parser_src}")
+endif()
+
 set(SFIZIOSO_PARSER_SRCS
   "${SFIZIOSO_DIR}/src/sfizz/Opcode.cpp"
   "${SFIZIOSO_DIR}/src/sfizz/Defaults.cpp"
   "${SFIZIOSO_DIR}/src/sfizz/OpcodeCleanup.cpp"
-  "${SFIZIOSO_DIR}/src/sfizz/parser/Parser.cpp"
+  "${_sfz_parser_patched}"
   "${SFIZIOSO_DIR}/src/sfizz/parser/ParserPrivate.cpp"
 )
 set(DEUTERIUM_SFZ_LOADER "${CMAKE_CURRENT_SOURCE_DIR}/Deuterium/GigSampler/SfzLoader.cpp")
@@ -169,6 +203,7 @@ function(deuterium_add_sfz _target)
   # Only these files see sfizz's headers: it has a Range.h, a Config.h,
   # a Layer.h... that must not shadow anyone else's
   set(_sfz_includes
+    "${SFIZIOSO_DIR}/src/sfizz/parser"
     "${SFIZIOSO_DIR}/src/sfizz"
     "${SFIZIOSO_DIR}/src"
     "${SFIZIOSO_COMPAT_DIR}"
