@@ -344,4 +344,9 @@ LoaderCacheStats loaderCacheStats();
 // are bounded and invalidate themselves on mtime/size changes.
 void clearLoaderCaches();
 
+// Only for the tests, null otherwise: called for each raw buffer that is
+// converted, by the thread that took it, once this thread has checked the
+// cancel token. To be set while nothing loads.
+extern void (*onRawBufferTaken)();
+
 }

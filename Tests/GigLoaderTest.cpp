@@ -1705,7 +1705,10 @@ TEST_CASE("loader: parallel_conversion_matches_sequential", "[deuterium]")
 
   auto parallel = loadGigFileSamples(loadGigFileMetadata(many), 48000, {});
   REQUIRE(parallel);
-  REQUIRE(loaderCacheStats().parallelConversions > afterSequential.parallelConversions);
+  // On a single core there is nothing to fan out to
+  if(std::thread::hardware_concurrency() > 1)
+    REQUIRE(
+        loaderCacheStats().parallelConversions > afterSequential.parallelConversions);
 
   // The first two samples of both banks hold the same waveform: whatever the
   // thread count, they must convert to the same bits
@@ -1729,26 +1732,37 @@ TEST_CASE("loader: parallel_conversion_matches_sequential", "[deuterium]")
     REQUIRE((*parRegions[r].sample.data)[0][100] != (*parRegions[0].sample.data)[0][100]);
 }
 
-// Cancelling once the fan-out is under way must abandon the load, not let it
-// run to completion.
+// A cancel that comes once every buffer has passed the check of the thread
+// that converts it must still abandon the load.
 TEST_CASE("loader: parallel_conversion_is_cancellable", "[deuterium]")
 {
-  const auto path = makeMultiSampleGigFile(tmp("cancelpar.gig"), 8, 500000);
+  static constexpr int buffers = 8;
+  // More than the megabyte under which a single thread converts
+  const auto path = makeMultiSampleGigFile(tmp("cancelpar.gig"), buffers, 100000);
 
   clearLoaderCaches();
   auto info = loadGigFileMetadata(path);
   REQUIRE(info);
 
-  auto token = std::make_shared<std::atomic<bool>>(false);
-  const auto beforeConversions = loaderCacheStats().parallelConversions;
-  std::thread canceller{[&] {
-    while(loaderCacheStats().parallelConversions == beforeConversions)
-      std::this_thread::yield();
-    token->store(true, std::memory_order_relaxed);
-  }};
+  static std::atomic<int> taken;
+  static std::shared_ptr<std::atomic<bool>> token;
+  taken = 0;
+  token = std::make_shared<std::atomic<bool>>(false);
+
+  struct Hook
+  {
+    Hook()
+    {
+      onRawBufferTaken = [] {
+        if(taken.fetch_add(1) + 1 == buffers)
+          token->store(true);
+      };
+    }
+    ~Hook() { onRawBufferTaken = nullptr; }
+  } hook;
 
   auto loaded = loadGigFileSamples(info, 48000, token);
-  canceller.join();
+  REQUIRE(taken == buffers);
   REQUIRE(!loaded);
 }
 
