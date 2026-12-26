@@ -897,6 +897,9 @@ void convertAndPrune(
           return;
         }
 
+        if(onRawBufferTaken)
+          onRawBufferTaken();
+
         auto& raw = rawBuffers[i];
         try
         {
@@ -945,7 +948,10 @@ void convertAndPrune(
     for(auto& t : helpers)
       t.join();
 
-    if(aborted.load(std::memory_order_relaxed))
+    // The workers check the token before each buffer: with as many workers as
+    // buffers, it is set after the last of these checks.
+    if(aborted.load(std::memory_order_relaxed)
+       || (cancelled && cancelled->load(std::memory_order_relaxed)))
     {
       wasCancelled = true;
       return;
@@ -3391,6 +3397,8 @@ std::shared_ptr<GigFileInfo> loadGigFileSamples(
     return {};
   }
 }
+
+void (*onRawBufferTaken)() = nullptr;
 
 LoaderCacheStats loaderCacheStats()
 {
